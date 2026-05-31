@@ -59,6 +59,8 @@ const (
 	CompactPath = 1008
 	// SharedExtentSources is a message to locate source files for shared extent spans.
 	SharedExtentSources = 1009
+	// GetMappingPlan is a message to build a patchwork mmap plan.
+	GetMappingPlan = 1010
 )
 
 const (

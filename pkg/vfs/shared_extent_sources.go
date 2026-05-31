@@ -2,7 +2,10 @@ package vfs
 
 import (
 	"errors"
+	"fmt"
+	"path/filepath"
 	"sort"
+	"sync"
 	"syscall"
 
 	"github.com/juicedata/juicefs/pkg/meta"
@@ -29,13 +32,212 @@ type SharedExtentSourceSpan struct {
 	SourceIndex int    `json:"sourceIndex"`
 	SourceIno   Ino    `json:"sourceIno"`
 	SourceOff   uint64 `json:"sourceOff"`
+	SliceID     uint64 `json:"sliceId,omitempty"`
+	SliceOff    uint64 `json:"sliceOff,omitempty"`
 }
+
+type MappingPlanRequest struct {
+	Target Ino
+	Off    uint64
+	Len    uint64
+}
+
+type MappingPlanResponse struct {
+	ArenaPath string                   `json:"arenaPath"`
+	ArenaIno  Ino                      `json:"arenaIno"`
+	Spans     []SharedExtentSourceSpan `json:"spans"`
+}
+
+type patchworkArenaCopyJob struct {
+	srcOff uint64
+	dstOff uint64
+	len    uint64
+}
+
+const patchworkArenaAlign = 2 * 1024 * 1024
 
 type sharedExtentSliceSpan struct {
 	start uint64
 	end   uint64
 	id    uint64
 	off   uint64
+}
+
+func decodeMappingPlanRequest(r *utils.Buffer) (*MappingPlanRequest, error) {
+	if r.Left() != 24 {
+		return nil, errors.New("invalid mapping plan request")
+	}
+	return &MappingPlanRequest{
+		Target: Ino(r.Get64()),
+		Off:    r.Get64(),
+		Len:    r.Get64(),
+	}, nil
+}
+
+func (v *VFS) GetMappingPlan(ctx meta.Context, req *MappingPlanRequest) (*MappingPlanResponse, syscall.Errno) {
+	if req == nil || req.Len == 0 || req.Off+req.Len < req.Off {
+		return nil, syscall.EINVAL
+	}
+	var targetAttr meta.Attr
+	if st := v.Meta.GetAttr(ctx, req.Target, &targetAttr); st != 0 {
+		return nil, st
+	}
+	if targetAttr.Typ != meta.TypeFile {
+		return nil, syscall.EINVAL
+	}
+	arenaIno, st := v.ensurePatchworkArenaFile(ctx)
+	if st != 0 {
+		return nil, st
+	}
+	spans, st := v.sharedExtentSourceSpans(ctx, []Ino{req.Target, req.Target}, []uint64{targetAttr.Length, targetAttr.Length}, req.Off, req.Len)
+	if st != 0 {
+		return nil, st
+	}
+	if st := v.populatePatchworkArena(ctx, req.Target, arenaIno, spans); st != 0 {
+		return nil, st
+	}
+	arenaPath := filepath.Join(v.Conf.Mountpoint, ".patchwork", "arena", "extents")
+	return &MappingPlanResponse{ArenaPath: arenaPath, ArenaIno: arenaIno, Spans: spans}, 0
+}
+
+func (v *VFS) ensurePatchworkArenaFile(ctx meta.Context) (Ino, syscall.Errno) {
+	patchwork, st := v.ensurePatchworkDir(ctx, meta.RootInode, ".patchwork")
+	if st != 0 {
+		return 0, st
+	}
+	arenaDir, st := v.ensurePatchworkDir(ctx, patchwork, "arena")
+	if st != 0 {
+		return 0, st
+	}
+	var ino Ino
+	var attr meta.Attr
+	st = v.Meta.Lookup(ctx, arenaDir, "extents", &ino, &attr, true)
+	if st == 0 {
+		if attr.Typ != meta.TypeFile {
+			return 0, syscall.EINVAL
+		}
+		return ino, 0
+	}
+	if st != syscall.ENOENT {
+		return 0, st
+	}
+	st = v.Meta.Create(ctx, arenaDir, "extents", 0644, 0, 0, &ino, &attr)
+	if st != 0 && st != syscall.EEXIST {
+		return 0, st
+	}
+	if st == syscall.EEXIST {
+		st = v.Meta.Lookup(ctx, arenaDir, "extents", &ino, &attr, true)
+	}
+	return ino, st
+}
+
+func (v *VFS) ensurePatchworkDir(ctx meta.Context, parent Ino, name string) (Ino, syscall.Errno) {
+	var ino Ino
+	var attr meta.Attr
+	st := v.Meta.Lookup(ctx, parent, name, &ino, &attr, true)
+	if st == 0 {
+		if attr.Typ != meta.TypeDirectory {
+			return 0, syscall.EINVAL
+		}
+		return ino, 0
+	}
+	if st != syscall.ENOENT {
+		return 0, st
+	}
+	st = v.Meta.Mkdir(ctx, parent, name, 0755, 0, 0, &ino, &attr)
+	if st != 0 && st != syscall.EEXIST {
+		return 0, st
+	}
+	if st == syscall.EEXIST {
+		st = v.Meta.Lookup(ctx, parent, name, &ino, &attr, true)
+	}
+	return ino, st
+}
+
+func (v *VFS) populatePatchworkArena(ctx meta.Context, target, arena Ino, spans []SharedExtentSourceSpan) syscall.Errno {
+	v.patchworkArenaM.Lock()
+	defer v.patchworkArenaM.Unlock()
+
+	var attr meta.Attr
+	if st := v.Meta.GetAttr(ctx, arena, &attr); st != 0 {
+		return st
+	}
+	if v.patchworkArenaNext < attr.Length {
+		v.patchworkArenaNext = alignUp(attr.Length, patchworkArenaAlign)
+	}
+
+	var jobs []patchworkArenaCopyJob
+	for i := range spans {
+		span := &spans[i]
+		if span.SourceIndex < 0 {
+			continue
+		}
+		key := fmt.Sprintf("%d:%d:%d", span.SliceID, span.SliceOff, span.Len)
+		dstOff, ok := v.patchworkArenaEntries[key]
+		if !ok {
+			dstOff = alignUp(v.patchworkArenaNext, patchworkArenaAlign)
+			v.patchworkArenaEntries[key] = dstOff
+			v.patchworkArenaNext = dstOff + alignUp(span.Len, patchworkArenaAlign)
+			jobs = append(jobs, patchworkArenaCopyJob{srcOff: span.Off, dstOff: dstOff, len: span.Len})
+		}
+		span.SourceIndex = 0
+		span.SourceIno = arena
+		span.SourceOff = dstOff
+	}
+	return v.copyPatchworkArenaRanges(ctx, target, arena, jobs)
+}
+
+func (v *VFS) copyPatchworkArenaRanges(ctx meta.Context, target, arena Ino, jobs []patchworkArenaCopyJob) syscall.Errno {
+	if len(jobs) == 0 {
+		return 0
+	}
+	const workers = 8
+	jobCh := make(chan patchworkArenaCopyJob)
+	errCh := make(chan syscall.Errno, 1)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobCh {
+				var copied, outLength uint64
+				st := v.Meta.CopyFileRange(ctx, target, job.srcOff, arena, job.dstOff, job.len, 0, &copied, &outLength)
+				if st == 0 && copied != job.len {
+					st = syscall.EIO
+				}
+				if st != 0 {
+					select {
+					case errCh <- st:
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+	for _, job := range jobs {
+		select {
+		case st := <-errCh:
+			close(jobCh)
+			wg.Wait()
+			return st
+		case jobCh <- job:
+		}
+	}
+	close(jobCh)
+	wg.Wait()
+	select {
+	case st := <-errCh:
+		return st
+	default:
+		v.reader.Invalidate(arena, 0, v.patchworkArenaNext)
+		v.invalidateAttr(arena)
+		return 0
+	}
+}
+
+func alignUp(v, align uint64) uint64 {
+	return (v + align - 1) / align * align
 }
 
 func decodeSharedExtentSourcesRequest(r *utils.Buffer) (*SharedExtentSourcesRequest, error) {
@@ -170,12 +372,20 @@ func (v *VFS) sharedExtentSourceSpans(ctx meta.Context, files []Ino, lengths []u
 					}
 				}
 			}
+			sliceID := uint64(0)
+			sliceOff := uint64(0)
+			if ok && target.id != 0 {
+				sliceID = target.id
+				sliceOff = target.off + start - target.start
+			}
 			appendSharedExtentSourceSpanSlice(&out, SharedExtentSourceSpan{
 				Off:         start,
 				Len:         stop - start,
 				SourceIndex: sourceIndex,
 				SourceIno:   sourceIno,
 				SourceOff:   sourceOff,
+				SliceID:     sliceID,
+				SliceOff:    sliceOff,
 			})
 		}
 	}
@@ -275,7 +485,7 @@ func appendSharedExtentSourceSpanSlice(spans *[]SharedExtentSourceSpan, span Sha
 	last := len(*spans) - 1
 	if last >= 0 {
 		prev := &(*spans)[last]
-		if prev.Off+prev.Len == span.Off && prev.SourceIndex == span.SourceIndex && prev.SourceIno == span.SourceIno && (span.SourceIndex < 0 || prev.SourceOff+prev.Len == span.SourceOff) {
+		if prev.Off+prev.Len == span.Off && prev.SourceIndex == span.SourceIndex && prev.SourceIno == span.SourceIno && prev.SliceID == span.SliceID && (span.SourceIndex < 0 || prev.SourceOff+prev.Len == span.SourceOff) && (span.SliceID == 0 || prev.SliceOff+prev.Len == span.SliceOff) {
 			prev.Len += span.Len
 			return
 		}

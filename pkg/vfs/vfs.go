@@ -1239,6 +1239,10 @@ type VFS struct {
 	modM       sync.Mutex
 	modifiedAt map[Ino]time.Time
 
+	patchworkArenaM       sync.Mutex
+	patchworkArenaEntries map[string]uint64
+	patchworkArenaNext    uint64
+
 	registry *prometheus.Registry
 }
 
@@ -1247,17 +1251,18 @@ func NewVFS(conf *Config, m meta.Meta, store chunk.ChunkStore, registerer promet
 	writer := NewDataWriter(conf, m, store, reader)
 
 	v := &VFS{
-		Conf:        conf,
-		Meta:        m,
-		Store:       store,
-		reader:      reader,
-		writer:      writer,
-		cacheFiller: NewCacheFiller(conf, m, store),
-		handles:     make(map[Ino][]*handle),
-		handleIno:   make(map[uint64]Ino),
-		modifiedAt:  make(map[meta.Ino]time.Time),
-		nextfh:      1,
-		registry:    registry,
+		Conf:                  conf,
+		Meta:                  m,
+		Store:                 store,
+		reader:                reader,
+		writer:                writer,
+		cacheFiller:           NewCacheFiller(conf, m, store),
+		handles:               make(map[Ino][]*handle),
+		handleIno:             make(map[uint64]Ino),
+		modifiedAt:            make(map[meta.Ino]time.Time),
+		patchworkArenaEntries: make(map[string]uint64),
+		nextfh:                1,
+		registry:              registry,
 	}
 
 	n := getInternalNode(ConfigInode)

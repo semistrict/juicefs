@@ -29,7 +29,7 @@ func TestSharedExtentSourcesSelectsEarliestSharedSource(t *testing.T) {
 		t.Fatal(eno)
 	}
 	want := []SharedExtentSourceSpan{{Off: 0, Len: 16 << 10, SourceIndex: 0, SourceIno: base, SourceOff: 0}}
-	if !reflect.DeepEqual(resp.Spans, want) {
+	if !reflect.DeepEqual(withoutSliceIdentity(resp.Spans), want) {
 		t.Fatalf("spans = %+v, want %+v", resp.Spans, want)
 	}
 }
@@ -55,7 +55,7 @@ func TestSharedExtentSourcesReportsUniqueAndHoleSpans(t *testing.T) {
 		{Off: 8 << 10, Len: 8 << 10, SourceIndex: 0, SourceIno: base, SourceOff: 8 << 10},
 		{Off: 16 << 10, Len: 4 << 10, SourceIndex: -1, SourceIno: 0, SourceOff: 0},
 	}
-	if !reflect.DeepEqual(resp.Spans, want) {
+	if !reflect.DeepEqual(withoutSliceIdentity(resp.Spans), want) {
 		t.Fatalf("spans = %+v, want %+v", resp.Spans, want)
 	}
 }
@@ -75,7 +75,7 @@ func TestSharedExtentSourcesSplitsAcrossChunks(t *testing.T) {
 		t.Fatal(eno)
 	}
 	want := []SharedExtentSourceSpan{{Off: meta.ChunkSize - 4096, Len: 8192, SourceIndex: 0, SourceIno: base, SourceOff: meta.ChunkSize - 4096}}
-	if !reflect.DeepEqual(resp.Spans, want) {
+	if !reflect.DeepEqual(withoutSliceIdentity(resp.Spans), want) {
 		t.Fatalf("spans = %+v, want %+v", resp.Spans, want)
 	}
 }
@@ -95,7 +95,7 @@ func TestSharedExtentSourcesReportsShiftedSourceOffset(t *testing.T) {
 		t.Fatal(eno)
 	}
 	want := []SharedExtentSourceSpan{{Off: 36 << 10, Len: 4 << 10, SourceIndex: 0, SourceIno: base, SourceOff: 4 << 10}}
-	if !reflect.DeepEqual(resp.Spans, want) {
+	if !reflect.DeepEqual(withoutSliceIdentity(resp.Spans), want) {
 		t.Fatalf("spans = %+v, want %+v", resp.Spans, want)
 	}
 }
@@ -135,9 +135,65 @@ func TestSharedExtentSourcesInternalControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []SharedExtentSourceSpan{{Off: 0, Len: 4096, SourceIndex: 0, SourceIno: base, SourceOff: 0}}
-	if !reflect.DeepEqual(resp.Spans, want) {
+	if !reflect.DeepEqual(withoutSliceIdentity(resp.Spans), want) {
 		t.Fatalf("spans = %+v, want %+v", resp.Spans, want)
 	}
+}
+
+func TestGetMappingPlanCreatesArenaBackedSpans(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	target := createSharedExtentSourceFile(t, v, "target")
+	writeSharedExtentSourceSlice(t, v, target, 0, 0, 4096)
+
+	resp, eno := v.GetMappingPlan(meta.Background(), &MappingPlanRequest{
+		Target: target,
+		Off:    0,
+		Len:    4096,
+	})
+	if eno != 0 {
+		t.Fatal(eno)
+	}
+	if resp.ArenaIno == 0 {
+		t.Fatalf("arena inode was not set")
+	}
+	want := []SharedExtentSourceSpan{{Off: 0, Len: 4096, SourceIndex: 0, SourceIno: resp.ArenaIno, SourceOff: 0}}
+	if !reflect.DeepEqual(withoutSliceIdentity(resp.Spans), want) {
+		t.Fatalf("spans = %+v, want %+v", resp.Spans, want)
+	}
+
+	var attr meta.Attr
+	if eno := v.Meta.GetAttr(meta.Background(), resp.ArenaIno, &attr); eno != 0 {
+		t.Fatal(eno)
+	}
+	if attr.Typ != meta.TypeFile {
+		t.Fatalf("arena type = %d, want file", attr.Typ)
+	}
+	if attr.Length < 4096 {
+		t.Fatalf("arena length = %d, want at least 4096", attr.Length)
+	}
+
+	var targetSlices, arenaSlices []meta.Slice
+	if eno := v.Meta.Read(meta.Background(), target, 0, &targetSlices); eno != 0 {
+		t.Fatal(eno)
+	}
+	if eno := v.Meta.Read(meta.Background(), resp.ArenaIno, 0, &arenaSlices); eno != 0 {
+		t.Fatal(eno)
+	}
+	if len(targetSlices) != 1 || len(arenaSlices) != 1 {
+		t.Fatalf("target slices = %+v, arena slices = %+v", targetSlices, arenaSlices)
+	}
+	if targetSlices[0].Id != arenaSlices[0].Id || targetSlices[0].Off != arenaSlices[0].Off || targetSlices[0].Len != arenaSlices[0].Len {
+		t.Fatalf("arena slice = %+v, want copy of %+v", arenaSlices[0], targetSlices[0])
+	}
+}
+
+func withoutSliceIdentity(spans []SharedExtentSourceSpan) []SharedExtentSourceSpan {
+	out := append([]SharedExtentSourceSpan(nil), spans...)
+	for i := range out {
+		out[i].SliceID = 0
+		out[i].SliceOff = 0
+	}
+	return out
 }
 
 func encodeSharedExtentSourcesRequest(files []Ino, ranges []SharedExtentSourceRange) []byte {
