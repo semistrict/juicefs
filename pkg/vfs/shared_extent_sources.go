@@ -500,7 +500,7 @@ func (v *VFS) sharedExtentFileSpans(ctx meta.Context, ino Ino, firstChunk, lastC
 	var out []sharedExtentSliceSpan
 	for chunk := firstChunk; chunk <= lastChunk; chunk++ {
 		var slices []meta.Slice
-		if st := v.Meta.Read(ctx, ino, uint32(chunk), &slices); st != 0 {
+		if st := v.Meta.ReadNoCompact(ctx, ino, uint32(chunk), &slices); st != 0 {
 			return nil, st
 		}
 		out = append(out, sharedExtentSliceSpans(chunk*meta.ChunkSize, slices)...)

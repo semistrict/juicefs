@@ -67,6 +67,10 @@ var (
 	inodeNeedPrefetch = uint64(utils.JitterIt(inodeBatch * 0.1)) // Add jitter to reduce probability of txn conflicts
 )
 
+func autoCompactDisabled() bool {
+	return os.Getenv("JUICEFS_DISABLE_AUTO_COMPACT") == "1"
+}
+
 func checkInodeName(name string) syscall.Errno {
 	if len(name) == 0 || strings.ContainsAny(name, "/\x00") {
 		return syscall.EINVAL
@@ -2121,13 +2125,48 @@ func (m *baseMeta) Read(ctx Context, inode Ino, indx uint32, slices *[]Slice) (s
 
 	*slices = buildSlice(ss)
 	m.of.CacheChunk(inode, indx, *slices)
-	if !m.conf.ReadOnly && (len(ss) >= 5 || len(*slices) >= 5) {
+	if !m.conf.ReadOnly && !autoCompactDisabled() && (len(ss) >= 5 || len(*slices) >= 5) {
 		tierID := -1
 		if f != nil {
 			tierID = int(f.attr.Tier)
 		}
 		go m.compactChunk(inode, indx, false, false, tierID)
 	}
+	return 0
+}
+
+func (m *baseMeta) ReadNoCompact(ctx Context, inode Ino, indx uint32, slices *[]Slice) (st syscall.Errno) {
+	f := m.of.find(inode)
+	if f != nil {
+		f.RLock()
+		defer f.RUnlock()
+	}
+	if ss, ok := m.of.ReadChunk(inode, indx); ok {
+		*slices = ss
+		return 0
+	}
+
+	*slices = nil
+	ss, st := m.en.doRead(ctx, inode, indx)
+	if st != 0 {
+		return st
+	}
+	if ss == nil {
+		return syscall.EIO
+	}
+	if len(ss) == 0 {
+		var attr Attr
+		if st = m.en.doGetAttr(ctx, inode, &attr); st != 0 {
+			return st
+		}
+		if attr.Typ != TypeFile {
+			return syscall.EPERM
+		}
+		return 0
+	}
+
+	*slices = buildSlice(ss)
+	m.of.CacheChunk(inode, indx, *slices)
 	return 0
 }
 
@@ -2177,7 +2216,7 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 	if st == 0 {
 		m.updateParentStat(ctx, inode, attr.Parent, delta.length, delta.space)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
-		if numSlices%100 == 99 || numSlices > 350 {
+		if !autoCompactDisabled() && (numSlices%100 == 99 || numSlices > 350) {
 			if numSlices < maxSlices {
 				go m.compactChunk(inode, indx, false, false, int(attr.Tier))
 			} else {

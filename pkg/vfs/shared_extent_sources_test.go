@@ -257,6 +257,41 @@ func TestGetMappingPlanReusesArenaOffsetForSharedSlices(t *testing.T) {
 	}
 }
 
+func TestGetMappingPlanDoesNotCompactFragmentedSourceChunks(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	target := createSharedExtentSourceFile(t, v, "target")
+	const pages = 8
+	for i := uint64(0); i < pages; i++ {
+		writeSharedExtentSourceSlice(t, v, target, i*4096, 0, 4096)
+	}
+
+	before := readSharedExtentSourceChunk(t, v, target, 0)
+	if len(before) != pages {
+		t.Fatalf("slice count before plan = %d, want %d", len(before), pages)
+	}
+
+	resp, eno := v.GetMappingPlan(meta.Background(), &MappingPlanRequest{
+		Target: target,
+		Off:    0,
+		Len:    pages * 4096,
+	})
+	if eno != 0 {
+		t.Fatal(eno)
+	}
+	if len(resp.Spans) != pages {
+		t.Fatalf("plan spans = %d, want %d fragmented spans", len(resp.Spans), pages)
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		after := readSharedExtentSourceChunk(t, v, target, 0)
+		if len(after) != len(before) {
+			t.Fatalf("GetMappingPlan compacted target chunk: before=%d after=%d", len(before), len(after))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestGetMappingPlanMapsFragmentedHugeBlockFromLeaf(t *testing.T) {
 	v, _ := createTestVFS(nil, "")
 	target := createSharedExtentSourceFile(t, v, "target")
@@ -384,6 +419,18 @@ func copySharedExtentSourceRange(t *testing.T, v *VFS, src, dst Ino, offIn, offO
 	if copied != size {
 		t.Fatalf("copied = %d, want %d", copied, size)
 	}
+}
+
+func readSharedExtentSourceChunk(t *testing.T, v *VFS, ino Ino, chunk uint32) []meta.Slice {
+	t.Helper()
+	if eno := v.Meta.InvalidateChunkCache(meta.Background(), ino, chunk); eno != 0 {
+		t.Fatalf("invalidate chunk cache: %s", eno)
+	}
+	var slices []meta.Slice
+	if eno := v.Meta.ReadNoCompact(meta.Background(), ino, chunk, &slices); eno != 0 {
+		t.Fatalf("read chunk: %s", eno)
+	}
+	return slices
 }
 
 func readSharedExtentSourceControlData(t *testing.T, v *VFS, ino Ino, fh uint64, off uint64) ([]byte, syscall.Errno) {

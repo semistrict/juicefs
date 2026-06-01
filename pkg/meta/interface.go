@@ -472,6 +472,8 @@ type Meta interface {
 	Close(ctx Context, inode Ino) syscall.Errno
 	// Read returns the list of slices on the given chunk.
 	Read(ctx Context, inode Ino, indx uint32, slices *[]Slice) syscall.Errno
+	// ReadNoCompact returns the list of slices on the given chunk without scheduling compaction.
+	ReadNoCompact(ctx Context, inode Ino, indx uint32, slices *[]Slice) syscall.Errno
 	// NewSlice returns an id for new slice.
 	NewSlice(ctx Context, id *uint64) syscall.Errno
 	// Write put a slice of data on top of the given chunk.
