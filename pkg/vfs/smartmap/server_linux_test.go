@@ -418,7 +418,7 @@ func TestUFFDSharedBackgroundReclaimDoesNotBatchDifferentScores(t *testing.T) {
 	require.Equal(t, uint64(uffdHugePageSize), targets[0].ranges[0].FileOffset)
 }
 
-func TestUFFDSharedSyncedExclusivePageRefreshDropsOldSlot(t *testing.T) {
+func TestUFFDSharedSyncedExclusivePageRefreshKeepsPopulatedSlot(t *testing.T) {
 	fd, err := unix.MemfdCreate("smartmap-refresh-test", unix.MFD_CLOEXEC)
 	require.NoError(t, err)
 	require.NoError(t, unix.Ftruncate(fd, uffdHugePageSize))
@@ -428,7 +428,6 @@ func TestUFFDSharedSyncedExclusivePageRefreshDropsOldSlot(t *testing.T) {
 	cache.fd = fd
 	cache.next = uffdHugePageSize
 	cache.resident = 1
-	cache.free = []uint64{uffdHugePageSize}
 
 	page := &uffdSharedPage{
 		key:       "old-source",
@@ -436,6 +435,7 @@ func TestUFFDSharedSyncedExclusivePageRefreshDropsOldSlot(t *testing.T) {
 		source:    uffdPageSource{key: "old-source"},
 		refs:      1,
 		populated: true,
+		dirty:     true,
 	}
 	page.cond = sync.NewCond(&cache.mu)
 	cache.pages[page.key] = page
@@ -448,10 +448,11 @@ func TestUFFDSharedSyncedExclusivePageRefreshDropsOldSlot(t *testing.T) {
 	require.Same(t, page, cache.pages["new-source"])
 	require.Same(t, page, memory.pages[0])
 	require.Equal(t, "new-source", page.source.key)
-	require.False(t, page.populated)
-	require.Equal(t, 0, cache.resident)
+	require.True(t, page.populated)
+	require.False(t, page.dirty)
+	require.Equal(t, 1, cache.resident)
 	require.Equal(t, uint64(0), page.shmOff)
-	require.Equal(t, []uint64{uint64(uffdHugePageSize)}, cache.free)
+	require.Empty(t, cache.free)
 }
 
 func TestUFFDSharedSyncedSharedPageIsNotDropped(t *testing.T) {
@@ -530,8 +531,9 @@ func TestUFFDSharedSyncedSourceKeyCollisionKeepsLiveSlot(t *testing.T) {
 	require.Equal(t, flushedSource.slices, exclusive.source.slices)
 	require.Equal(t, exclusive.key, exclusive.source.key)
 	require.Equal(t, uint64(0), exclusive.shmOff)
-	require.False(t, exclusive.populated)
-	require.Equal(t, 1, cache.resident)
+	require.True(t, exclusive.populated)
+	require.False(t, exclusive.dirty)
+	require.Equal(t, 2, cache.resident)
 }
 
 func TestUFFDSharedSyncedRejectsMismatchedSharedMemoryOffset(t *testing.T) {
@@ -546,6 +548,84 @@ func TestUFFDSharedSyncedRejectsMismatchedSharedMemoryOffset(t *testing.T) {
 		ShmOffset:  0,
 	}})
 	require.ErrorContains(t, err, "shared memory offset")
+}
+
+func TestUFFDSharedWriteFaultExclusivePageStaysInPlaceButUnshareable(t *testing.T) {
+	fd, err := unix.MemfdCreate("smartmap-exclusive-write-test", unix.MFD_CLOEXEC)
+	require.NoError(t, err)
+	require.NoError(t, unix.Ftruncate(fd, uffdHugePageSize))
+
+	cache := newUFFDSharedCache()
+	defer cache.close()
+	cache.fd = fd
+	cache.next = uffdHugePageSize
+	cache.resident = 1
+
+	page := &uffdSharedPage{
+		key:       "source",
+		shmOff:    0,
+		source:    uffdPageSource{key: "source"},
+		refs:      1,
+		populated: true,
+	}
+	page.cond = sync.NewCond(&cache.mu)
+	cache.pages[page.key] = page
+	memory := &uffdMemory{pages: map[uint64]*uffdSharedPage{0: page}}
+
+	shmOff, err := cache.makeWritablePage(memory, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), shmOff)
+	require.Same(t, page, memory.pages[0])
+	require.True(t, page.dirty)
+	require.True(t, page.populated)
+	require.Equal(t, 1, page.refs)
+	require.Nil(t, cache.pages["source"])
+	require.Same(t, page, cache.pages[page.key])
+	require.NotEqual(t, "source", page.key)
+	require.False(t, cache.evictionCandidateLocked(page, nil, nil, false, true))
+}
+
+func TestUFFDSharedWriteFaultSharedPageCopiesBeforeWrite(t *testing.T) {
+	fd, err := unix.MemfdCreate("smartmap-shared-write-test", unix.MFD_CLOEXEC)
+	require.NoError(t, err)
+	require.NoError(t, unix.Ftruncate(fd, 2*uffdHugePageSize))
+
+	cache := newUFFDSharedCache()
+	defer cache.close()
+	cache.fd = fd
+	cache.next = uffdHugePageSize
+	cache.resident = 1
+
+	require.NoError(t, cache.ensureMappedLocked())
+	for i := 0; i < 256; i++ {
+		cache.mapped[i] = byte(i)
+	}
+
+	shared := &uffdSharedPage{
+		key:       "source",
+		shmOff:    0,
+		source:    uffdPageSource{key: "source"},
+		refs:      2,
+		populated: true,
+	}
+	shared.cond = sync.NewCond(&cache.mu)
+	cache.pages[shared.key] = shared
+	memory := &uffdMemory{pages: map[uint64]*uffdSharedPage{0: shared}}
+
+	shmOff, err := cache.makeWritablePage(memory, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(uffdHugePageSize), shmOff)
+	require.Equal(t, 1, shared.refs)
+	require.Same(t, shared, cache.pages["source"])
+	private := memory.pages[0]
+	require.NotSame(t, shared, private)
+	require.Equal(t, shmOff, private.shmOff)
+	require.Equal(t, 1, private.refs)
+	require.True(t, private.populated)
+	require.True(t, private.dirty)
+	require.Equal(t, 2, cache.resident)
+	require.Equal(t, cache.mapped[:256], cache.mapped[shmOff:shmOff+256])
+	require.False(t, cache.evictionCandidateLocked(private, nil, nil, false, true))
 }
 
 func newTestUFFDBackgroundReclaimCache(pagesCount int) (*uffdSharedCache, []*uffdSharedPage) {
@@ -584,7 +664,7 @@ func TestUFFDSharedHugeTLBMemoryIntegration(t *testing.T) {
 
 	v, _ := createTestVFS(nil, "")
 	ctx := vfs.NewLogContext(meta.Background())
-	const memorySize = 1024 << 20
+	const memorySize = 64 << 20
 	writeLargeVFSFile(t, v, ctx, "base-memory", memorySize)
 	cloneVFSFile(t, v, ctx, "base-memory", "clone-memory")
 
@@ -602,8 +682,6 @@ func TestUFFDSharedHugeTLBMemoryIntegration(t *testing.T) {
 	skipUnavailableHugeTLB(t, cloneErr)
 	require.NoError(t, cloneErr)
 	defer cloneOpen.Close()
-	_, err = unix.Pwrite(cloneOpen.fd, []byte{0xff}, int64(shmOffsetForFileOffset(t, cloneOpen.extents, 0)))
-	require.ErrorIs(t, err, syscall.EBADF, "clients should receive a read-only shared memory fd")
 	require.Equal(t, baseOpen.extents, cloneOpen.extents, "cloned clean pages should reuse the same shared hugetlb offsets")
 	require.Len(t, cloneOpen.extents, 1, "contiguous shared pages should be returned as one extent")
 	requireCloseSharedMemoryFile(t, cloneOpen)

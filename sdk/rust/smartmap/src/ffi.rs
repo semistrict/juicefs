@@ -176,7 +176,9 @@ pub extern "C" fn jfs_smartmap_mapping_sync(
         let writeback_path = cstr(writeback_path)?;
         let callbacks = unsafe_ref(callbacks, "callbacks")?;
         let mut hooks = FfiMutatorHooks { callbacks };
-        mapping.inner.sync_dirty(writeback_path, &mut hooks)?;
+        mapping
+            .inner
+            .sync_dirty_exclusive(writeback_path, &mut hooks)?;
         Ok(())
     })
 }

@@ -4,9 +4,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use crate::{Result, HUGE_PAGE_SIZE};
 
 const UFFD_API: u64 = 0xAA;
+const UFFD_FEATURE_PAGEFAULT_FLAG_WP: u64 = 1 << 0;
 const UFFD_FEATURE_MISSING_HUGETLBFS: u64 = 1 << 4;
 const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
-const UFFD_FEATURE_WP_ASYNC: u64 = 1 << 15;
+const UFFD_FEATURE_WP_HUGETLBFS_SHMEM: u64 = 1 << 12;
 const UFFDIO_REGISTER_MODE_MISSING: u64 = 1 << 0;
 const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
 const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
@@ -69,29 +70,24 @@ impl UserfaultFd {
         let fd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
         let mut api = UffdioApi {
             api: UFFD_API,
-            features: UFFD_FEATURE_MISSING_HUGETLBFS
+            features: UFFD_FEATURE_PAGEFAULT_FLAG_WP
+                | UFFD_FEATURE_MISSING_HUGETLBFS
                 | UFFD_FEATURE_MINOR_HUGETLBFS
-                | UFFD_FEATURE_WP_ASYNC,
+                | UFFD_FEATURE_WP_HUGETLBFS_SHMEM,
             ioctls: 0,
         };
         ioctl(fd.as_raw_fd(), uffdio_api_ioctl(), &mut api).map_err(|err| {
             io::Error::new(
                 err.kind(),
-                format!("userfaultfd async write-protect is unavailable: {err}"),
+                format!("userfaultfd synchronous write-protect is unavailable: {err}"),
             )
         })?;
-        let mut reg = UffdioRegister {
-            range: UffdioRange {
-                start: base as u64,
-                len: len as u64,
-            },
-            mode: UFFDIO_REGISTER_MODE_MISSING
-                | UFFDIO_REGISTER_MODE_MINOR
-                | UFFDIO_REGISTER_MODE_WP,
-            ioctls: 0,
-        };
-        ioctl(fd.as_raw_fd(), uffdio_register_ioctl(), &mut reg)?;
+        register_range(fd.as_raw_fd(), base, len)?;
         Ok(Self { fd })
+    }
+
+    pub fn register_range(&self, addr: usize, len: usize) -> Result<()> {
+        register_range(self.fd.as_raw_fd(), addr, len)
     }
 
     pub fn write_protect(&self, addr: usize, len: usize, protect: bool) -> Result<()> {
@@ -109,6 +105,19 @@ impl UserfaultFd {
         ioctl(self.fd.as_raw_fd(), uffdio_writeprotect_ioctl(), &mut wp)?;
         Ok(())
     }
+}
+
+fn register_range(fd: RawFd, addr: usize, len: usize) -> Result<()> {
+    let mut reg = UffdioRegister {
+        range: UffdioRange {
+            start: addr as u64,
+            len: len as u64,
+        },
+        mode: UFFDIO_REGISTER_MODE_MISSING | UFFDIO_REGISTER_MODE_MINOR | UFFDIO_REGISTER_MODE_WP,
+        ioctls: 0,
+    };
+    ioctl(fd, uffdio_register_ioctl(), &mut reg)?;
+    Ok(())
 }
 
 impl AsRawFd for UserfaultFd {

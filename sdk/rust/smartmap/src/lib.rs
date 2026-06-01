@@ -87,8 +87,7 @@ impl Client {
         }
 
         let memfd = unsafe { File::from_raw_fd(fds.remove(0).into_raw_fd()) };
-        let mapping =
-            Mapping::map_private_extents(memfd.as_raw_fd(), mapped.size, &mapped.extents)?;
+        let mapping = Mapping::map_shared_extents(memfd.as_raw_fd(), mapped.size, &mapped.extents)?;
         let uffd = UserfaultFd::new_registered(mapping.as_ptr() as usize, mapping.len())?;
         let attach = protocol::Frame::attach(mapping.as_ptr() as usize, mapping.len());
         uds::send_json_with_fds(&stream, &attach, &[uffd.as_raw_fd()])?;
@@ -186,7 +185,7 @@ impl SmartMapping {
         let ranges = report
             .written_pages
             .iter()
-            .map(|page| control_range_for_offset(&self.extents, page.offset))
+            .map(|page| self.mapping.control_range_for_offset(page.offset))
             .collect::<Result<Vec<_>>>()?;
         if !ranges.is_empty() {
             self.send_frame(&protocol::Frame::synced(ranges))?;
@@ -229,7 +228,14 @@ impl SmartMapping {
                 }
                 Err(e) => Err(io::Error::new(io::ErrorKind::Other, e.to_string())),
             },
-            protocol::TYPE_WRITE_FAULT => handler.write_fault(&msg.ranges),
+            protocol::TYPE_WRITE_FAULT => match self.mapping.remap_shared_ranges(
+                self.memfd.as_raw_fd(),
+                &self.uffd,
+                &msg.ranges,
+            ) {
+                Ok(()) => handler.write_fault(&msg.ranges),
+                Err(e) => Err(io::Error::new(io::ErrorKind::Other, e.to_string())),
+            },
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported Smartmap control message {other}"),
@@ -258,28 +264,4 @@ fn send_frame(stream: &UnixStream, write_mu: &Mutex<()>, frame: &protocol::Frame
         .lock()
         .map_err(|_| Error::Protocol("Smartmap socket write lock poisoned".into()))?;
     uds::send_json_with_fds(stream, frame, &[])
-}
-
-fn control_range_for_offset(extents: &[Extent], offset: usize) -> Result<ControlRange> {
-    let file_offset =
-        u64::try_from(offset).map_err(|_| Error::Protocol("synced offset too large".into()))?;
-    let end = file_offset
-        .checked_add(HUGE_PAGE_SIZE)
-        .ok_or_else(|| Error::Protocol("synced offset overflows".into()))?;
-    for extent in extents {
-        let extent_end = extent
-            .file_offset
-            .checked_add(extent.length)
-            .ok_or_else(|| Error::Protocol("Smartmap extent overflows".into()))?;
-        if file_offset >= extent.file_offset && end <= extent_end {
-            return Ok(ControlRange {
-                file_offset,
-                length: HUGE_PAGE_SIZE,
-                shm_offset: extent.shm_offset + file_offset - extent.file_offset,
-            });
-        }
-    }
-    Err(Error::Protocol(format!(
-        "synced offset {file_offset} is outside Smartmap extents"
-    )))
 }

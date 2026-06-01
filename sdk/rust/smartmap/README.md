@@ -1,13 +1,13 @@
 # JuiceFS Smartmap Rust Client
 
 This crate is an embeddable Linux client for the JuiceFS Smartmap socket API.
-Smartmap gives a runtime one contiguous private mapping of a JuiceFS file while
+Smartmap gives a runtime one contiguous writable mapping of a JuiceFS file while
 the mounted JuiceFS process deduplicates clean 2 MiB ranges in shared hugetlb
 memory and services page faults with `userfaultfd`.
 
 Opening a mapping creates one persistent Unix socket session for one file. The
-client sends a `map` frame, receives a read-only shared-memory fd plus extents,
-maps those extents privately as one virtual range, creates and registers its own
+client sends a `map` frame, receives a shared-memory fd plus extents,
+maps those extents shared as one virtual range, creates and registers its own
 `userfaultfd`, sends `attach`, and then uses the same socket for synchronous
 server controls until the mapping is closed.
 
@@ -47,13 +47,12 @@ fn main() -> juicefs_smartmap::Result<()> {
 ```
 
 Dirty writeback policy belongs to the embedder. A VM runtime should write dirty
-private pages back through the mounted JuiceFS path on its own timer or sync
-policy. `SmartMapping::sync_dirty` pauses the mutator only long enough to find
-and write-protect dirty pages, then resumes it while those pages are written
-through the mounted path. If the mutator writes a protected page before the
-background copy reaches it, the server sends a synchronous `write_fault`
-control; the client finishes that page's writeback, acks the control, and the
-server unprotects and wakes the blocked write.
+pages back through the mounted JuiceFS path on its own timer or sync policy.
+`SmartMapping::sync_dirty` pauses the mutator long enough to find and
+write-protect dirty pages, then writes them through the mounted path. Writes to
+clean protected pages block in synchronous UFFD WP; the server either grants an
+exclusive shared page or allocates a copied hugetlb page, the client remaps that
+2 MiB range, and then the server unprotects and wakes the blocked write.
 
 ## Read Path
 
@@ -65,8 +64,8 @@ shared backing memory.
 On a read fault, the server maps the fault address to a file offset, finds the
 deduplicated shared page, loads that 2 MiB range from JuiceFS if needed, and
 continues or copies the fault from the shared backing. Clean pages can be
-released later for memory pressure; private dirty pages stay client-owned until
-the embedder writes them back through FUSE.
+released later for memory pressure; dirty pages stay resident until the embedder
+writes them back through FUSE.
 
 ## C ABI
 

@@ -87,6 +87,7 @@ type uffdSharedPage struct {
 	probeSeq  uint64
 	probeHit  bool
 	probeCold bool
+	dirty     bool
 	evictedAt uint64
 	protected uint64
 	lastUsed  uint64
@@ -193,7 +194,7 @@ func handleSmartmapSession(v *vfs.VFS, conn smartmapConn, done <-chan struct{}, 
 			logger.Warnf("close smartmap memory %s: %s", memory.path, err)
 		}
 	}()
-	clientFD, err := cache.openReadOnlyFD()
+	clientFD, err := cache.openClientFD()
 	if err != nil {
 		conn.writeFatal(err)
 		return
@@ -392,18 +393,18 @@ func (c *uffdSharedCache) allocatePageLocked(key string, source uffdPageSource, 
 	return page, nil
 }
 
-func (c *uffdSharedCache) openReadOnlyFD() (int, error) {
+func (c *uffdSharedCache) openClientFD() (int, error) {
 	c.mu.Lock()
 	fd := c.fd
 	c.mu.Unlock()
 	if fd < 0 {
 		return -1, errors.New("shared hugetlb memfd is closed")
 	}
-	roFD, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", fd), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	clientFD, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", fd), unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, fmt.Errorf("open read-only shared hugetlb memfd: %w", err)
+		return -1, fmt.Errorf("open shared hugetlb memfd for smartmap client: %w", err)
 	}
-	return roFD, nil
+	return clientFD, nil
 }
 
 func (c *uffdSharedCache) beginMemorySession(memory *uffdMemory, session *uffdSharedSession) error {
@@ -481,6 +482,7 @@ func (c *uffdSharedCache) releasePageLocked(page *uffdSharedPage) error {
 	page.populated = false
 	page.loading = false
 	page.evicting = false
+	page.dirty = false
 	c.clearProbeLocked(page)
 	page.evictedAt = 0
 	page.protected = 0
@@ -499,7 +501,6 @@ func (c *uffdSharedCache) refreshExclusiveSyncedPage(memory *uffdMemory, fileOff
 	}
 
 	oldKey := page.key
-	oldSource := page.source
 	if oldKey != source.key {
 		delete(c.pages, oldKey)
 		source.key = c.uniqueSyncedSourceKeyLocked(source.key, page)
@@ -507,22 +508,7 @@ func (c *uffdSharedCache) refreshExclusiveSyncedPage(memory *uffdMemory, fileOff
 		c.pages[page.key] = page
 	}
 	page.source = source
-
-	if page.populated {
-		if err := c.discardSlotLocked(page.shmOff); err != nil {
-			if oldKey != page.key {
-				delete(c.pages, page.key)
-				page.key = oldKey
-				c.pages[oldKey] = page
-			}
-			page.source = oldSource
-			return false, err
-		}
-		if c.resident > 0 {
-			c.resident--
-		}
-	}
-	page.populated = false
+	page.dirty = false
 	page.loading = false
 	page.evicting = false
 	page.evictedAt = 0
@@ -741,18 +727,43 @@ func (s *uffdSharedSession) handleFault(pf *uffdPagefault) error {
 		return fmt.Errorf("fault file offset %d is outside shared memory layout", fileOff)
 	}
 	if pf.flags&uffdPagefaultFlagWP != 0 {
-		ranges := []uffdControlRange{{
-			FileOffset: fileOff,
-			Length:     uffdHugePageSize,
-			ShmOffset:  page.shmOff,
-		}}
-		if err := s.requestWriteFault(ranges); err != nil {
+		writeRange, remap, err := s.prepareWriteFault(fileOff)
+		if err != nil {
+			// TODO: terminate the affected VM or inject SIGBUS into the blocked mutator.
+			logger.Errorf("smartmap write fault CoW setup failed; mutator may remain blocked path=%s file_offset=%d fault_addr=%#x: %s", s.memory.path, fileOff, pf.address, err)
 			return err
+		}
+		if remap {
+			ranges := []uffdControlRange{writeRange}
+			if err := s.requestWriteFault(ranges); err != nil {
+				return err
+			}
 		}
 		if err := uffdWriteProtect(s.uffdFd, pageAddr, uintptr(uffdHugePageSize), false); err != nil {
 			return err
 		}
 		return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
+	}
+	if pf.flags&uffdPagefaultFlagWrite != 0 {
+		if err := s.populatePage(page); err != nil {
+			return err
+		}
+		writeRange, remap, err := s.prepareWriteFault(fileOff)
+		if err != nil {
+			// TODO: terminate the affected VM or inject SIGBUS into the blocked mutator.
+			logger.Errorf("smartmap write fault CoW setup failed; mutator may remain blocked path=%s file_offset=%d fault_addr=%#x: %s", s.memory.path, fileOff, pf.address, err)
+			return err
+		}
+		if remap {
+			ranges := []uffdControlRange{writeRange}
+			if err := s.requestWriteFault(ranges); err != nil {
+				return err
+			}
+		}
+		if err := s.continueWritableFault(pageAddr, page, pf); err != nil {
+			return err
+		}
+		return s.maybeStartProbeRound(page)
 	}
 	if pf.flags&uffdPagefaultFlagMinor != 0 {
 		s.cache.touchPage(page)
@@ -806,6 +817,9 @@ func (s *uffdSharedSession) handleSynced(ranges []uffdControlRange) error {
 		} else if page.shmOff != r.ShmOffset {
 			return fmt.Errorf("synced range file offset %d has shared memory offset %d, want %d", r.FileOffset, r.ShmOffset, page.shmOff)
 		}
+		if st := s.v.Meta.InvalidateChunkCache(s.ctx, s.memory.inode, uint32(r.FileOffset/meta.ChunkSize)); st != 0 {
+			return fmt.Errorf("invalidate synced chunk metadata for inode %d offset %d: %w", s.memory.inode, r.FileOffset, st)
+		}
 		source, err := captureUFFDPageSource(s.v, s.ctx, s.memory.inode, s.memory.fileLen, r.FileOffset)
 		if err != nil {
 			return err
@@ -815,6 +829,95 @@ func (s *uffdSharedSession) handleSynced(ranges []uffdControlRange) error {
 		}
 	}
 	return nil
+}
+
+func (s *uffdSharedSession) prepareWriteFault(fileOff uint64) (uffdControlRange, bool, error) {
+	page := s.memory.pages[fileOff]
+	if page == nil {
+		return uffdControlRange{}, false, fmt.Errorf("write fault file offset %d is outside shared memory layout", fileOff)
+	}
+	oldShmOff := page.shmOff
+	if err := s.populatePage(page); err != nil {
+		return uffdControlRange{}, false, err
+	}
+	shmOff, err := s.cache.makeWritablePage(s.memory, fileOff)
+	if err != nil {
+		return uffdControlRange{}, false, err
+	}
+	return uffdControlRange{
+		FileOffset: fileOff,
+		Length:     uffdHugePageSize,
+		ShmOffset:  shmOff,
+	}, shmOff != oldShmOff, nil
+}
+
+func (c *uffdSharedCache) makeWritablePage(memory *uffdMemory, fileOff uint64) (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	page := memory.pages[fileOff]
+	if page == nil {
+		return 0, fmt.Errorf("write fault file offset %d is outside shared memory layout", fileOff)
+	}
+	for page.loading || page.evicting {
+		page.cond.Wait()
+	}
+	if page.err != nil {
+		return 0, page.err
+	}
+	if !page.populated {
+		return 0, fmt.Errorf("write fault page at %d is not populated", fileOff)
+	}
+	if err := c.ensureMappedLocked(); err != nil {
+		return 0, err
+	}
+	if page.refs == 1 {
+		c.markWritableExclusiveLocked(memory, fileOff, page)
+		return page.shmOff, nil
+	}
+	if page.refs < 1 {
+		return 0, fmt.Errorf("write fault page at %d has invalid refcount %d", fileOff, page.refs)
+	}
+
+	oldPage := page
+	oldShmOff := oldPage.shmOff
+	newPage, err := c.allocatePageLocked(c.nextPrivateKeyLocked(memory, fileOff), oldPage.source, 1)
+	if err != nil {
+		return 0, err
+	}
+	if err := c.ensureMappedLocked(); err != nil {
+		_ = c.releasePageLocked(newPage)
+		return 0, err
+	}
+	copy(c.mapped[newPage.shmOff:newPage.shmOff+uffdHugePageSize], c.mapped[oldShmOff:oldShmOff+uffdHugePageSize])
+	newPage.populated = true
+	newPage.dirty = true
+	c.resident++
+	c.touchPageLocked(newPage)
+	memory.pages[fileOff] = newPage
+	oldPage.refs--
+	c.clearProbeLocked(oldPage)
+	oldPage.cond.Broadcast()
+	c.reclaimCond.Broadcast()
+	return newPage.shmOff, nil
+}
+
+func (c *uffdSharedCache) markWritableExclusiveLocked(memory *uffdMemory, fileOff uint64, page *uffdSharedPage) {
+	if c.pages[page.key] == page {
+		delete(c.pages, page.key)
+	}
+	page.key = c.nextPrivateKeyLocked(memory, fileOff)
+	c.pages[page.key] = page
+	page.dirty = true
+	page.protected = 0
+	page.evictedAt = 0
+	c.clearProbeLocked(page)
+	c.touchPageLocked(page)
+}
+
+func (c *uffdSharedCache) nextPrivateKeyLocked(memory *uffdMemory, fileOff uint64) string {
+	c.control++
+	return fmt.Sprintf("private:%p:%d:%d", memory, fileOff, c.control)
 }
 
 func (s *uffdSharedSession) continueCleanReadFault(pageAddr uintptr, pf *uffdPagefault) error {
@@ -840,7 +943,30 @@ func (s *uffdSharedSession) continueCleanReadFault(pageAddr uintptr, pf *uffdPag
 	return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
 }
 
+func (s *uffdSharedSession) continueWritableFault(pageAddr uintptr, page *uffdSharedPage, pf *uffdPagefault) error {
+	err := uffdContinueMode(s.uffdFd, pageAddr, uintptr(uffdHugePageSize), uint64(uffdioContinueModeDontWake))
+	if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ESRCH) {
+		return nil
+	}
+	if errors.Is(err, unix.EAGAIN) {
+		s.retries = append(s.retries, *pf)
+		s.signalWake()
+		return nil
+	}
+	if errors.Is(err, unix.EINVAL) {
+		return s.copyFaultFromPageMode(pageAddr, page, pf, false)
+	}
+	if err != nil {
+		return err
+	}
+	return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
+}
+
 func (s *uffdSharedSession) copyFaultFromPage(pageAddr uintptr, page *uffdSharedPage, pf *uffdPagefault) error {
+	return s.copyFaultFromPageMode(pageAddr, page, pf, true)
+}
+
+func (s *uffdSharedSession) copyFaultFromPageMode(pageAddr uintptr, page *uffdSharedPage, pf *uffdPagefault, writeProtect bool) error {
 	buf := uffdPagePool.Get().([]byte)
 	if cap(buf) < uffdHugePageSize {
 		buf = make([]byte, uffdHugePageSize)
@@ -850,7 +976,10 @@ func (s *uffdSharedSession) copyFaultFromPage(pageAddr uintptr, page *uffdShared
 	if err := s.cache.copyPageAt(buf, page.shmOff); err != nil {
 		return err
 	}
-	mode := uint64(uffdioCopyModeDontWake | uffdioCopyModeWP)
+	mode := uint64(uffdioCopyModeDontWake)
+	if writeProtect {
+		mode |= uint64(uffdioCopyModeWP)
+	}
 	err := uffdCopyMode(s.uffdFd, pageAddr, uintptr(uffdHugePageSize), buf, mode)
 	if errors.Is(err, unix.EAGAIN) {
 		s.retries = append(s.retries, *pf)
@@ -858,6 +987,9 @@ func (s *uffdSharedSession) copyFaultFromPage(pageAddr uintptr, page *uffdShared
 		return nil
 	}
 	if errors.Is(err, unix.EEXIST) {
+		if !writeProtect {
+			return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
+		}
 		return s.continueCleanReadFault(pageAddr, pf)
 	}
 	if errors.Is(err, unix.ESRCH) {
@@ -1151,7 +1283,7 @@ func (c *uffdSharedCache) reserveEvictionBatchLocked(skip *uffdSharedPage, block
 }
 
 func (c *uffdSharedCache) evictionCandidateLocked(page, skip *uffdSharedPage, blocked map[*uffdSharedPage]struct{}, probeColdOnly, allowProtected bool) bool {
-	if page == nil || page == skip || !page.populated || page.loading || page.evicting || page.refs <= 0 {
+	if page == nil || page == skip || !page.populated || page.dirty || page.loading || page.evicting || page.refs <= 0 {
 		return false
 	}
 	if blocked != nil {

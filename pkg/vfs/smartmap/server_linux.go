@@ -24,10 +24,6 @@ package smartmap
 #include <sys/syscall.h>
 #include <sys/ioctl.h>
 
-#ifndef UFFD_FEATURE_WP_ASYNC
-#define UFFD_FEATURE_WP_ASYNC (1 << 15)
-#endif
-
 #ifndef UFFDIO_COPY_MODE_WP
 #define UFFDIO_COPY_MODE_WP ((__u64)1 << 1)
 #endif
@@ -73,7 +69,6 @@ const (
 	uffdFeatureMinorHugetlbfs   = C.UFFD_FEATURE_MINOR_HUGETLBFS
 	uffdFeaturePagefaultFlagWP  = C.UFFD_FEATURE_PAGEFAULT_FLAG_WP
 	uffdFeatureWPHugetlbfsShmem = C.UFFD_FEATURE_WP_HUGETLBFS_SHMEM
-	uffdFeatureWPAsync          = C.UFFD_FEATURE_WP_ASYNC
 
 	uffdPagefaultFlagWrite = C.UFFD_PAGEFAULT_FLAG_WRITE
 	uffdPagefaultFlagMinor = C.UFFD_PAGEFAULT_FLAG_MINOR

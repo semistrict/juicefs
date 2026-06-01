@@ -457,6 +457,34 @@ func TestUFFDSyncPausesMutatorAndFlushesDirtyPrivatePage(t *testing.T) {
 	requireFuseFileByte(t, memoryPath, 0, privateByte)
 }
 
+func TestUFFDFirstTouchWriteFaultFlushesDirtyPrivatePage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real FUSE/userfaultfd integration test in short mode")
+	}
+
+	tmp := t.TempDir()
+	mp, sock := setupFuseUFFDMountWithOptions(t, tmp, smartmap.Options{})
+	const memorySize = fuseUFFDHugePageSize
+	memoryPath := filepath.Join(mp, "vm-memory")
+	writeFuseUFFDFile(t, memoryPath, memorySize)
+
+	const privateByte = 0xa4
+	result := runFuseUFFDClient(t, fuseUFFDClientScript{
+		Sock:          sock,
+		Path:          "/vm-memory",
+		WritebackPath: memoryPath,
+		Size:          memorySize,
+		Actions: []fuseUFFDClientAction{
+			{Op: "write", Offset: 0, Value: privateByte},
+			{Op: "sync"},
+			{Op: "expect_pause_count", Count: 1},
+			{Op: "read", Offset: 0, Want: privateByte},
+		},
+	})
+	requireFuseUFFDClientResult(t, result)
+	requireFuseFileByte(t, memoryPath, 0, privateByte)
+}
+
 func TestUFFDSyncResumesMutatorOnWritebackError(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping real FUSE/userfaultfd integration test in short mode")

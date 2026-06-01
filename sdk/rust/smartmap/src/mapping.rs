@@ -2,6 +2,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::fs::FileExt;
 use std::ptr;
+use std::sync::Mutex;
 use std::{
     fs::{File, OpenOptions},
     path::Path,
@@ -20,6 +21,7 @@ pub struct Mapping {
     len: usize,
     pagemap: File,
     page_size: u64,
+    pages: Mutex<Vec<u64>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -35,12 +37,13 @@ pub struct SyncedPage {
 }
 
 impl Mapping {
-    pub fn map_private_extents(fd: RawFd, size: u64, extents: &[Extent]) -> Result<Self> {
+    pub fn map_shared_extents(fd: RawFd, size: u64, extents: &[Extent]) -> Result<Self> {
         if size == 0 || size % HUGE_PAGE_SIZE != 0 {
             return Err(Error::Protocol(format!(
                 "mapping size must be a non-zero {HUGE_PAGE_SIZE}-byte multiple"
             )));
         }
+        let pages = page_offsets(size, extents)?;
         let len = usize::try_from(size).map_err(|_| Error::Protocol("mapping too large".into()))?;
         let reserve = unsafe {
             libc::mmap(
@@ -62,7 +65,7 @@ impl Mapping {
                     addr as *mut libc::c_void,
                     extent.length as usize,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
                     fd,
                     extent.shm_offset as libc::off_t,
                 )
@@ -98,6 +101,7 @@ impl Mapping {
             len,
             pagemap,
             page_size,
+            pages: Mutex::new(pages),
         })
     }
 
@@ -111,6 +115,80 @@ impl Mapping {
 
     pub unsafe fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub fn remap_shared_ranges(
+        &self,
+        fd: RawFd,
+        uffd: &UserfaultFd,
+        ranges: &[ControlRange],
+    ) -> Result<()> {
+        let mut pages = self
+            .pages
+            .lock()
+            .map_err(|_| Error::Protocol("Smartmap page table lock poisoned".into()))?;
+        for range in ranges {
+            let (off, len) = self.control_range(range)?;
+            let page_index = off / HUGE_PAGE_SIZE as usize;
+            let addr = unsafe { self.ptr.add(off) };
+            let mapped = unsafe {
+                libc::mmap(
+                    addr as *mut libc::c_void,
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    fd,
+                    range.shm_offset as libc::off_t,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error().into());
+            }
+            if mapped != addr as *mut libc::c_void {
+                return Err(Error::Protocol(format!(
+                    "Smartmap remap moved page: got {mapped:p}, want {addr:p}"
+                )));
+            }
+            match uffd.write_protect(addr as usize, len, false) {
+                Ok(()) => {}
+                Err(Error::Io(err))
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL) | Some(libc::ENOENT) | Some(libc::ESRCH)
+                    ) =>
+                {
+                    uffd.register_range(addr as usize, len)?;
+                    uffd.write_protect(addr as usize, len, false)?;
+                }
+                Err(err) => return Err(err),
+            }
+            pages[page_index] = range.shm_offset;
+        }
+        Ok(())
+    }
+
+    pub fn control_range_for_offset(&self, offset: usize) -> Result<ControlRange> {
+        if offset % HUGE_PAGE_SIZE as usize != 0 {
+            return Err(Error::Protocol(format!(
+                "Smartmap control offset {offset} is not 2 MiB aligned"
+            )));
+        }
+        let pages = self
+            .pages
+            .lock()
+            .map_err(|_| Error::Protocol("Smartmap page table lock poisoned".into()))?;
+        let page_index = offset / HUGE_PAGE_SIZE as usize;
+        let Some(shm_offset) = pages.get(page_index) else {
+            return Err(Error::Protocol(format!(
+                "Smartmap control offset {offset} is outside mapping length {}",
+                self.len
+            )));
+        };
+        Ok(ControlRange {
+            file_offset: offset as u64,
+            length: HUGE_PAGE_SIZE,
+            shm_offset: *shm_offset,
+        })
     }
 
     pub fn release_clean_ranges(&self, ranges: &[ControlRange]) -> Result<Vec<ControlRange>> {
@@ -176,11 +254,15 @@ impl Mapping {
     }
 
     fn control_range(&self, range: &ControlRange) -> Result<(usize, usize)> {
-        if range.file_offset % HUGE_PAGE_SIZE != 0 || range.length != HUGE_PAGE_SIZE {
+        if range.file_offset % HUGE_PAGE_SIZE != 0
+            || range.shm_offset % HUGE_PAGE_SIZE != 0
+            || range.length != HUGE_PAGE_SIZE
+        {
             return Err(Error::Protocol(format!(
-                "control range [{}, {}) is not one 2 MiB page",
+                "control range [{}, {}) at shm offset {} is not one 2 MiB-aligned page",
                 range.file_offset,
-                range.file_offset + range.length
+                range.file_offset + range.length,
+                range.shm_offset
             )));
         }
         let off = usize::try_from(range.file_offset)
@@ -297,6 +379,47 @@ fn pagemap_entry(pagemap: &std::fs::File, addr: usize, page_size: u64) -> io::Re
     let mut buf = [0u8; PAGEMAP_ENTRY_SIZE as usize];
     pagemap.read_exact_at(&mut buf, vpn * PAGEMAP_ENTRY_SIZE)?;
     Ok(u64::from_le_bytes(buf))
+}
+
+fn page_offsets(size: u64, extents: &[Extent]) -> Result<Vec<u64>> {
+    let page_count = usize::try_from(size / HUGE_PAGE_SIZE)
+        .map_err(|_| Error::Protocol("Smartmap mapping has too many pages".into()))?;
+    let mut pages = vec![u64::MAX; page_count];
+    for extent in extents {
+        if extent.file_offset % HUGE_PAGE_SIZE != 0
+            || extent.length % HUGE_PAGE_SIZE != 0
+            || extent.shm_offset % HUGE_PAGE_SIZE != 0
+        {
+            return Err(Error::Protocol(format!(
+                "Smartmap extent [{}, {}) at shm offset {} is not 2 MiB aligned",
+                extent.file_offset,
+                extent.file_offset + extent.length,
+                extent.shm_offset
+            )));
+        }
+        let start = usize::try_from(extent.file_offset / HUGE_PAGE_SIZE)
+            .map_err(|_| Error::Protocol("Smartmap extent offset too large".into()))?;
+        let count = usize::try_from(extent.length / HUGE_PAGE_SIZE)
+            .map_err(|_| Error::Protocol("Smartmap extent length too large".into()))?;
+        for i in 0..count {
+            let page = start + i;
+            if page >= pages.len() {
+                return Err(Error::Protocol(format!(
+                    "Smartmap extent [{}, {}) exceeds mapping size {}",
+                    extent.file_offset,
+                    extent.file_offset + extent.length,
+                    size
+                )));
+            }
+            pages[page] = extent.shm_offset + i as u64 * HUGE_PAGE_SIZE;
+        }
+    }
+    if let Some((idx, _)) = pages.iter().enumerate().find(|(_, off)| **off == u64::MAX) {
+        return Err(Error::Protocol(format!(
+            "Smartmap extents do not cover 2 MiB page {idx}"
+        )));
+    }
+    Ok(pages)
 }
 
 impl Drop for Mapping {
