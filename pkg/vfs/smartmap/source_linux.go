@@ -45,7 +45,7 @@ func captureUFFDPageSource(v *vfs.VFS, ctx vfs.LogContext, ino vfs.Ino, fileLeng
 	pageStart := uint32(off - chunkBase)
 	pageEnd := pageStart + uffdHugePageSize
 	var slices []meta.Slice
-	if st := v.Meta.Read(ctx, ino, chunkIndex, &slices); st != 0 {
+	if st := v.Meta.ReadNoCompact(ctx, ino, chunkIndex, &slices); st != 0 {
 		return uffdPageSource{}, fmt.Errorf("read metadata slices for inode %d chunk %d: %w", ino, chunkIndex, st)
 	}
 	source := uffdPageSource{

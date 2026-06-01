@@ -28,6 +28,10 @@ package smartmap
 #define UFFDIO_COPY_MODE_WP ((__u64)1 << 1)
 #endif
 
+#ifndef UFFDIO_CONTINUE_MODE_WP
+#define UFFDIO_CONTINUE_MODE_WP ((__u64)1 << 1)
+#endif
+
 struct jfs_uffd_pagefault {
 	__u64 flags;
 	__u64 address;
@@ -86,6 +90,7 @@ const (
 	uffdioCopyModeDontWake     = C.UFFDIO_COPY_MODE_DONTWAKE
 	uffdioCopyModeWP           = C.UFFDIO_COPY_MODE_WP
 	uffdioContinueModeDontWake = C.UFFDIO_CONTINUE_MODE_DONTWAKE
+	uffdioContinueModeWP       = C.UFFDIO_CONTINUE_MODE_WP
 	uffdioWriteProtectModeWP   = C.UFFDIO_WRITEPROTECT_MODE_WP
 )
 

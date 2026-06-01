@@ -921,7 +921,12 @@ func (c *uffdSharedCache) nextPrivateKeyLocked(memory *uffdMemory, fileOff uint6
 }
 
 func (s *uffdSharedSession) continueCleanReadFault(pageAddr uintptr, pf *uffdPagefault) error {
-	err := uffdContinueMode(s.uffdFd, pageAddr, uintptr(uffdHugePageSize), uint64(uffdioContinueModeDontWake))
+	err := uffdContinueMode(
+		s.uffdFd,
+		pageAddr,
+		uintptr(uffdHugePageSize),
+		uint64(uffdioContinueModeDontWake|uffdioContinueModeWP),
+	)
 	if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ESRCH) {
 		return nil
 	}
@@ -931,13 +936,6 @@ func (s *uffdSharedSession) continueCleanReadFault(pageAddr uintptr, pf *uffdPag
 		return nil
 	}
 	if err != nil {
-		return err
-	}
-	if err = uffdWriteProtect(s.uffdFd, pageAddr, uintptr(uffdHugePageSize), true); err != nil {
-		_ = uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ESRCH) {
-			return nil
-		}
 		return err
 	}
 	return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
