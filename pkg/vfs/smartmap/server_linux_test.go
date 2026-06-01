@@ -162,6 +162,11 @@ func TestSmartmapOptionsResidentSize(t *testing.T) {
 	require.Contains(t, err.Error(), "smartmap resident size")
 }
 
+func TestSmartmapOptionsDefaultProbeEvictionWhenResidentSizeSet(t *testing.T) {
+	options := normalizeOptions(Options{ResidentSize: 4 * uffdHugePageSize})
+	require.Equal(t, uffdEvictionPolicyProbe, options.EvictionPolicy)
+}
+
 func TestUFFDControlAckIsMetadataOnly(t *testing.T) {
 	ok := true
 	payload, err := json.Marshal(smartmapFrame{
@@ -1143,7 +1148,10 @@ func TestUFFDSharedProbeEvictionComparesAgainstFaultOnlyLRU(t *testing.T) {
 		writeLargeVFSFile(t, v, ctx, "base-memory", memorySize)
 
 		sock := filepath.Join(t.TempDir(), "smartmap.sock")
-		stop, err := StartWithOptions(v, sock, Options{ResidentSize: 4 * uffdHugePageSize})
+		stop, err := StartWithOptions(v, sock, Options{
+			ResidentSize:   4 * uffdHugePageSize,
+			EvictionPolicy: "lru",
+		})
 		require.NoError(t, err)
 		defer stop()
 
@@ -1199,7 +1207,7 @@ func TestUFFDSharedProbeEvictionComparesAgainstFaultOnlyLRU(t *testing.T) {
 	})
 }
 
-func TestUFFDSharedRefaultProtectionKeepsQuickRefaultsByDefault(t *testing.T) {
+func TestUFFDSharedRefaultProtectionKeepsQuickRefaultsWithLRU(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping real userfaultfd hugetlb integration test in short mode")
 	}
@@ -1212,7 +1220,10 @@ func TestUFFDSharedRefaultProtectionKeepsQuickRefaultsByDefault(t *testing.T) {
 	writeLargeVFSFile(t, v, ctx, "base-memory", memorySize)
 
 	sock := filepath.Join(t.TempDir(), "smartmap.sock")
-	stop, err := StartWithOptions(v, sock, Options{ResidentSize: 4 * uffdHugePageSize})
+	stop, err := StartWithOptions(v, sock, Options{
+		ResidentSize:   4 * uffdHugePageSize,
+		EvictionPolicy: "lru",
+	})
 	require.NoError(t, err)
 	defer stop()
 

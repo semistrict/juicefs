@@ -41,25 +41,28 @@ func captureUFFDPageSource(v *vfs.VFS, ctx vfs.LogContext, ino vfs.Ino, fileLeng
 		return uffdPageSource{}, fmt.Errorf("shared page offset %d is not 2 MiB aligned", off)
 	}
 	chunkIndex := uint32(off / meta.ChunkSize)
-	chunkBase := uint64(chunkIndex) * meta.ChunkSize
-	pageStart := uint32(off - chunkBase)
-	pageEnd := pageStart + uffdHugePageSize
 	var slices []meta.Slice
 	if st := v.Meta.ReadNoCompact(ctx, ino, chunkIndex, &slices); st != 0 {
 		return uffdPageSource{}, fmt.Errorf("read metadata slices for inode %d chunk %d: %w", ino, chunkIndex, st)
 	}
+	return buildUFFDPageSource(ino, fileLength, off, slices)
+}
+
+func buildUFFDPageSource(ino vfs.Ino, fileLength, off uint64, slices []meta.Slice) (uffdPageSource, error) {
+	if off%uffdHugePageSize != 0 {
+		return uffdPageSource{}, fmt.Errorf("shared page offset %d is not 2 MiB aligned", off)
+	}
+	chunkIndex := uint32(off / meta.ChunkSize)
+	chunkBase := uint64(chunkIndex) * meta.ChunkSize
+	pageStart := uint32(off - chunkBase)
+	pageEnd := pageStart + uffdHugePageSize
 	source := uffdPageSource{
 		inode:      ino,
 		chunkIndex: chunkIndex,
 		offset:     pageStart,
 		slices:     make([]meta.Slice, 0, len(slices)+1),
 	}
-	key := make([]byte, 0, 64+len(slices)*48)
-	key = append(key, "range="...)
-	key = strconv.AppendUint(key, uint64(chunkIndex), 10)
-	key = append(key, ':')
-	key = strconv.AppendUint(key, uint64(pageStart), 10)
-	key = append(key, ';')
+	key := make([]byte, 0, len(slices)*48)
 	pos := uint32(0)
 	for _, s := range slices {
 		sStart, sEnd := pos, pos+s.Len

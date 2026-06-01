@@ -171,6 +171,16 @@ impl SmartMapping {
         self.mapping.sync_dirty(&self.uffd, writeback_path, hooks)
     }
 
+    pub fn sync_dirty_offsets<P: AsRef<Path>, H: MutatorHooks>(
+        &self,
+        writeback_path: P,
+        dirty_page_offsets: impl IntoIterator<Item = u64>,
+        hooks: &mut H,
+    ) -> Result<SyncReport> {
+        self.mapping
+            .sync_dirty_offsets(&self.uffd, writeback_path, dirty_page_offsets, hooks)
+    }
+
     pub fn sync_dirty_exclusive<P: AsRef<Path>, H: MutatorHooks>(
         &self,
         writeback_path: P,
@@ -181,9 +191,20 @@ impl SmartMapping {
         Ok(report)
     }
 
+    pub fn sync_dirty_offsets_exclusive<P: AsRef<Path>, H: MutatorHooks>(
+        &self,
+        writeback_path: P,
+        dirty_page_offsets: impl IntoIterator<Item = u64>,
+        hooks: &mut H,
+    ) -> Result<SyncReport> {
+        let report = self.sync_dirty_offsets(writeback_path, dirty_page_offsets, hooks)?;
+        self.notify_synced(&report)?;
+        Ok(report)
+    }
+
     fn notify_synced(&self, report: &SyncReport) -> Result<()> {
         let ranges = report
-            .written_pages
+            .synced_pages
             .iter()
             .map(|page| self.mapping.control_range_for_offset(page.offset))
             .collect::<Result<Vec<_>>>()?;
@@ -233,7 +254,10 @@ impl SmartMapping {
                 &self.uffd,
                 &msg.ranges,
             ) {
-                Ok(()) => handler.write_fault(&msg.ranges),
+                Ok(()) => match self.mapping.mark_dirty_ranges(&msg.ranges) {
+                    Ok(()) => handler.write_fault(&msg.ranges),
+                    Err(e) => Err(io::Error::new(io::ErrorKind::Other, e.to_string())),
+                },
                 Err(e) => Err(io::Error::new(io::ErrorKind::Other, e.to_string())),
             },
             other => Err(io::Error::new(

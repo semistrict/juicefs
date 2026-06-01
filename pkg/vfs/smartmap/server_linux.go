@@ -169,6 +169,7 @@ func StartWithOptions(v *vfs.VFS, socketPath string, options Options) (func(), e
 	if socketPath == "" {
 		return func() {}, nil
 	}
+	options = normalizeOptions(options)
 	maxResidentPages, err := validateOptions(options)
 	if err != nil {
 		return nil, err
@@ -256,6 +257,13 @@ func StartWithOptions(v *vfs.VFS, socketPath string, options Options) (func(), e
 
 	logger.Infof("serving Smartmap userfaultfd requests on %s", socketPath)
 	return stop, nil
+}
+
+func normalizeOptions(options Options) Options {
+	if options.ResidentSize > 0 && options.EvictionPolicy == "" {
+		options.EvictionPolicy = uffdEvictionPolicyProbe
+	}
+	return options
 }
 
 func validateOptions(options Options) (int, error) {
@@ -442,7 +450,7 @@ func unixConnFD(conn *net.UnixConn) (int, error) {
 
 func readUFFDFaults(fd int) ([]uffdPagefault, error) {
 	msgSize := int(unsafe.Sizeof(uffdMsg{}))
-	buf := make([]byte, msgSize)
+	buf := make([]byte, msgSize*64)
 	var faults []uffdPagefault
 	for {
 		n, err := syscall.Read(fd, buf)
@@ -455,15 +463,17 @@ func readUFFDFaults(fd int) ([]uffdPagefault, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read uffd: %w", err)
 		}
-		if n != msgSize {
-			return nil, fmt.Errorf("short uffd message: got %d, want %d", n, msgSize)
+		if n%msgSize != 0 {
+			return nil, fmt.Errorf("short uffd message batch: got %d, want multiple of %d", n, msgSize)
 		}
-		msg := (*uffdMsg)(unsafe.Pointer(&buf[0]))
-		if msg.event != uffdEventPagefault {
-			return nil, fmt.Errorf("unsupported uffd event: %d", msg.event)
+		for off := 0; off < n; off += msgSize {
+			msg := (*uffdMsg)(unsafe.Pointer(&buf[off]))
+			if msg.event != uffdEventPagefault {
+				return nil, fmt.Errorf("unsupported uffd event: %d", msg.event)
+			}
+			arg := msg.arg
+			faults = append(faults, *(*uffdPagefault)(unsafe.Pointer(&arg[0])))
 		}
-		arg := msg.arg
-		faults = append(faults, *(*uffdPagefault)(unsafe.Pointer(&arg[0])))
 	}
 }
 

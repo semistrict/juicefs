@@ -325,8 +325,21 @@ func (c *uffdSharedCache) openMappedFile(v *vfs.VFS, ctx vfs.LogContext, reqPath
 		active:  make(map[*uffdSharedSession]struct{}),
 	}
 	memory.extents = make([]UFFDExtent, 0, pageCount)
+	var chunkIndex uint32
+	var chunkSlices []meta.Slice
+	var haveChunkSlices bool
 	for off := uint64(0); off < size; off += uffdHugePageSize {
-		source, err := captureUFFDPageSource(v, ctx, entry.Inode, attr.Length, off)
+		currentChunkIndex := uint32(off / meta.ChunkSize)
+		if !haveChunkSlices || currentChunkIndex != chunkIndex {
+			chunkSlices = nil
+			if st := v.Meta.ReadNoCompact(ctx, entry.Inode, currentChunkIndex, &chunkSlices); st != 0 {
+				c.releaseMemoryPages(memory)
+				return nil, fmt.Errorf("read metadata slices for inode %d chunk %d: %w", entry.Inode, currentChunkIndex, st)
+			}
+			chunkIndex = currentChunkIndex
+			haveChunkSlices = true
+		}
+		source, err := buildUFFDPageSource(entry.Inode, attr.Length, off, chunkSlices)
 		if err != nil {
 			c.releaseMemoryPages(memory)
 			return nil, err
@@ -727,17 +740,15 @@ func (s *uffdSharedSession) handleFault(pf *uffdPagefault) error {
 		return fmt.Errorf("fault file offset %d is outside shared memory layout", fileOff)
 	}
 	if pf.flags&uffdPagefaultFlagWP != 0 {
-		writeRange, remap, err := s.prepareWriteFault(fileOff)
+		writeRange, _, err := s.prepareWriteFault(fileOff)
 		if err != nil {
 			// TODO: terminate the affected VM or inject SIGBUS into the blocked mutator.
 			logger.Errorf("smartmap write fault CoW setup failed; mutator may remain blocked path=%s file_offset=%d fault_addr=%#x: %s", s.memory.path, fileOff, pf.address, err)
 			return err
 		}
-		if remap {
-			ranges := []uffdControlRange{writeRange}
-			if err := s.requestWriteFault(ranges); err != nil {
-				return err
-			}
+		ranges := []uffdControlRange{writeRange}
+		if err := s.requestWriteFault(ranges); err != nil {
+			return err
 		}
 		if err := uffdWriteProtect(s.uffdFd, pageAddr, uintptr(uffdHugePageSize), false); err != nil {
 			return err
@@ -745,20 +756,15 @@ func (s *uffdSharedSession) handleFault(pf *uffdPagefault) error {
 		return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
 	}
 	if pf.flags&uffdPagefaultFlagWrite != 0 {
-		if err := s.populatePage(page); err != nil {
-			return err
-		}
-		writeRange, remap, err := s.prepareWriteFault(fileOff)
+		writeRange, _, err := s.prepareWriteFault(fileOff)
 		if err != nil {
 			// TODO: terminate the affected VM or inject SIGBUS into the blocked mutator.
 			logger.Errorf("smartmap write fault CoW setup failed; mutator may remain blocked path=%s file_offset=%d fault_addr=%#x: %s", s.memory.path, fileOff, pf.address, err)
 			return err
 		}
-		if remap {
-			ranges := []uffdControlRange{writeRange}
-			if err := s.requestWriteFault(ranges); err != nil {
-				return err
-			}
+		ranges := []uffdControlRange{writeRange}
+		if err := s.requestWriteFault(ranges); err != nil {
+			return err
 		}
 		if err := s.continueWritableFault(pageAddr, page, pf); err != nil {
 			return err

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::fs::FileExt;
@@ -22,12 +23,14 @@ pub struct Mapping {
     pagemap: File,
     page_size: u64,
     pages: Mutex<Vec<u64>>,
+    dirty_huge_pages: Mutex<BTreeSet<usize>>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SyncReport {
     pub dirty_pages: usize,
     pub written_pages: Vec<SyncedPage>,
+    pub synced_pages: Vec<SyncedPage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +105,7 @@ impl Mapping {
             pagemap,
             page_size,
             pages: Mutex::new(pages),
+            dirty_huge_pages: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -167,6 +171,18 @@ impl Mapping {
         Ok(())
     }
 
+    pub fn mark_dirty_ranges(&self, ranges: &[ControlRange]) -> Result<()> {
+        let mut dirty = self
+            .dirty_huge_pages
+            .lock()
+            .map_err(|_| Error::Protocol("Smartmap dirty set lock poisoned".into()))?;
+        for range in ranges {
+            let (off, _) = self.control_range(range)?;
+            dirty.insert(off);
+        }
+        Ok(())
+    }
+
     pub fn control_range_for_offset(&self, offset: usize) -> Result<ControlRange> {
         if offset % HUGE_PAGE_SIZE as usize != 0 {
             return Err(Error::Protocol(format!(
@@ -195,6 +211,9 @@ impl Mapping {
         let mut released = Vec::new();
         for range in ranges {
             let (off, len) = self.control_range(range)?;
+            if self.tracked_dirty(off)? {
+                continue;
+            }
             if !self.page_state(off)?.releasable() {
                 continue;
             }
@@ -236,21 +255,66 @@ impl Mapping {
         let dirty = protect_result?;
         resume?;
         let written_pages = self.flush_pages(uffd, writeback_path, &dirty, hooks)?;
+        let synced_pages = written_pages.clone();
+        self.clear_tracked_dirty(&dirty)?;
         Ok(SyncReport {
             dirty_pages: dirty.len(),
             written_pages,
+            synced_pages,
+        })
+    }
+
+    pub fn sync_dirty_offsets<P: AsRef<Path>, H: MutatorHooks>(
+        &self,
+        uffd: &UserfaultFd,
+        writeback_path: P,
+        dirty_page_offsets: impl IntoIterator<Item = u64>,
+        hooks: &mut H,
+    ) -> Result<SyncReport> {
+        let page_size = self.page_size as usize;
+        let dirty_pages = self.normalize_dirty_offsets(dirty_page_offsets, page_size)?;
+        if dirty_pages.is_empty() {
+            return Ok(SyncReport::default());
+        }
+        let dirty_huge_pages = huge_page_offsets(&dirty_pages);
+        hooks.pause()?;
+        let protect_result: Result<()> = (|| {
+            for off in &dirty_huge_pages {
+                uffd.write_protect(self.ptr as usize + *off, HUGE_PAGE_SIZE as usize, true)?;
+            }
+            Ok(())
+        })();
+        let resume = hooks.resume();
+        protect_result?;
+        resume?;
+
+        let written_pages = self.flush_dirty_offsets(writeback_path, &dirty_pages, page_size)?;
+        for off in &dirty_huge_pages {
+            hooks.page_synced(*off)?;
+        }
+        self.clear_tracked_dirty(&dirty_huge_pages)?;
+        let synced_pages = dirty_huge_pages
+            .into_iter()
+            .map(|offset| SyncedPage {
+                offset,
+                length: HUGE_PAGE_SIZE as usize,
+            })
+            .collect();
+        Ok(SyncReport {
+            dirty_pages: dirty_pages.len(),
+            written_pages,
+            synced_pages,
         })
     }
 
     fn dirty_pages(&self) -> Result<Vec<usize>> {
-        let mut dirty = Vec::new();
-        for off in (0..self.len).step_by(HUGE_PAGE_SIZE as usize) {
-            if !self.page_state(off)?.dirty() {
-                continue;
-            }
-            dirty.push(off);
-        }
-        Ok(dirty)
+        Ok(self
+            .dirty_huge_pages
+            .lock()
+            .map_err(|_| Error::Protocol("Smartmap dirty set lock poisoned".into()))?
+            .iter()
+            .copied()
+            .collect())
     }
 
     fn control_range(&self, range: &ControlRange) -> Result<(usize, usize)> {
@@ -297,6 +361,50 @@ impl Mapping {
         Ok(PageState::Dirty)
     }
 
+    fn tracked_dirty(&self, off: usize) -> Result<bool> {
+        Ok(self
+            .dirty_huge_pages
+            .lock()
+            .map_err(|_| Error::Protocol("Smartmap dirty set lock poisoned".into()))?
+            .contains(&off))
+    }
+
+    fn clear_tracked_dirty(&self, pages: &[usize]) -> Result<()> {
+        let mut dirty = self
+            .dirty_huge_pages
+            .lock()
+            .map_err(|_| Error::Protocol("Smartmap dirty set lock poisoned".into()))?;
+        for off in pages {
+            dirty.remove(off);
+        }
+        Ok(())
+    }
+
+    fn normalize_dirty_offsets(
+        &self,
+        offsets: impl IntoIterator<Item = u64>,
+        page_size: usize,
+    ) -> Result<BTreeSet<usize>> {
+        let mut dirty_pages = BTreeSet::new();
+        for off in offsets {
+            if off % page_size as u64 != 0 {
+                return Err(Error::Protocol(format!(
+                    "Smartmap dirty offset {off} is not {page_size}-byte aligned"
+                )));
+            }
+            let off = usize::try_from(off)
+                .map_err(|_| Error::Protocol("Smartmap dirty offset is too large".into()))?;
+            if off >= self.len {
+                return Err(Error::Protocol(format!(
+                    "Smartmap dirty offset {off} is outside mapping length {}",
+                    self.len
+                )));
+            }
+            dirty_pages.insert(off);
+        }
+        Ok(dirty_pages)
+    }
+
     fn flush_pages<P: AsRef<Path>, H: MutatorHooks>(
         &self,
         uffd: &UserfaultFd,
@@ -328,6 +436,68 @@ impl Mapping {
         file.sync_all()?;
         Ok(written_pages)
     }
+
+    fn flush_dirty_offsets<P: AsRef<Path>>(
+        &self,
+        writeback_path: P,
+        dirty_pages: &BTreeSet<usize>,
+        page_size: usize,
+    ) -> Result<Vec<SyncedPage>> {
+        if dirty_pages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(writeback_path)?;
+        let data = unsafe { self.as_slice() };
+        let mut written_pages = Vec::new();
+        for (off, len) in coalesce_dirty_offsets(dirty_pages, page_size, self.len) {
+            let page_buf = data[off..off + len].to_vec();
+            file.write_all_at(&page_buf, off as u64)?;
+            written_pages.push(SyncedPage {
+                offset: off,
+                length: len,
+            });
+        }
+        file.sync_data()?;
+        Ok(written_pages)
+    }
+}
+
+fn huge_page_offsets(dirty_pages: &BTreeSet<usize>) -> Vec<usize> {
+    let huge_page_size = HUGE_PAGE_SIZE as usize;
+    dirty_pages
+        .iter()
+        .map(|off| off / huge_page_size * huge_page_size)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn coalesce_dirty_offsets(
+    dirty_pages: &BTreeSet<usize>,
+    page_size: usize,
+    mapping_len: usize,
+) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut current: Option<(usize, usize)> = None;
+    for page_off in dirty_pages {
+        let page_len = page_size.min(mapping_len - *page_off);
+        let page_end = page_off + page_len;
+        match current {
+            Some((start, end)) if *page_off == end => current = Some((start, page_end)),
+            Some((start, end)) => {
+                ranges.push((start, end - start));
+                current = Some((*page_off, page_end));
+            }
+            None => current = Some((*page_off, page_end)),
+        }
+    }
+    if let Some((start, end)) = current {
+        ranges.push((start, end - start));
+    }
+    ranges
 }
 
 enum PageState {
@@ -337,10 +507,6 @@ enum PageState {
 }
 
 impl PageState {
-    fn dirty(&self) -> bool {
-        matches!(self, Self::Dirty)
-    }
-
     fn releasable(&self) -> bool {
         matches!(self, Self::Absent | Self::WriteProtected)
     }
@@ -432,3 +598,23 @@ impl Drop for Mapping {
 
 unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_offsets_coalesce_adjacent_host_pages() {
+        let pages = BTreeSet::from([0, 4096, 3 * 4096, HUGE_PAGE_SIZE as usize]);
+        assert_eq!(
+            coalesce_dirty_offsets(&pages, 4096, 2 * HUGE_PAGE_SIZE as usize),
+            vec![(0, 8192), (12288, 4096), (HUGE_PAGE_SIZE as usize, 4096)]
+        );
+    }
+
+    #[test]
+    fn dirty_offsets_report_containing_huge_pages() {
+        let pages = BTreeSet::from([0, 4096, HUGE_PAGE_SIZE as usize + 4096]);
+        assert_eq!(huge_page_offsets(&pages), vec![0, HUGE_PAGE_SIZE as usize]);
+    }
+}

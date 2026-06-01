@@ -504,6 +504,22 @@ func mountFlags() []cli.Flag {
 			Name:  "smartmap-resident-size",
 			Usage: "max resident Smartmap clean page memory",
 		})
+		selfFlags = append(selfFlags, &cli.StringFlag{
+			Name:  "smartmap-eviction-policy",
+			Usage: "Smartmap eviction policy",
+		})
+		selfFlags = append(selfFlags, &cli.IntFlag{
+			Name:  "smartmap-probe-candidate-pages",
+			Usage: "Smartmap probe eviction candidate page count",
+		})
+		selfFlags = append(selfFlags, &cli.IntFlag{
+			Name:  "smartmap-probe-evict-pages",
+			Usage: "Smartmap probe eviction target page count",
+		})
+		selfFlags = append(selfFlags, &cli.IntFlag{
+			Name:  "smartmap-probe-monitor-ms",
+			Usage: "Smartmap probe eviction monitor delay in milliseconds",
+		})
 	}
 	return append(selfFlags, fuseFlags()...)
 }
@@ -1148,6 +1164,10 @@ func mountMain(v *vfs.VFS, c *cli.Context) {
 	if runtime.GOOS == "linux" {
 		conf.SmartmapSocket = c.String("smartmap-socket")
 		conf.SmartmapResidentSize = utils.ParseBytes(c, "smartmap-resident-size", 'B')
+		conf.SmartmapEvictionPolicy = c.String("smartmap-eviction-policy")
+		conf.SmartmapProbeCandidatePages = c.Int("smartmap-probe-candidate-pages")
+		conf.SmartmapProbeEvictPages = c.Int("smartmap-probe-evict-pages")
+		conf.SmartmapProbeMonitorMillis = c.Int("smartmap-probe-monitor-ms")
 	}
 	rootSquash := c.String("root-squash")
 	allSquash := c.String("all-squash")
@@ -1168,7 +1188,11 @@ func mountMain(v *vfs.VFS, c *cli.Context) {
 	logger.Infof("Mounting volume %s at %q ...", conf.Format.Name, conf.Meta.MountPoint)
 	if conf.SmartmapSocket != "" {
 		stopUFFD, err := smartmap.StartWithOptions(v, conf.SmartmapSocket, smartmap.Options{
-			ResidentSize: conf.SmartmapResidentSize,
+			ResidentSize:        conf.SmartmapResidentSize,
+			EvictionPolicy:      conf.SmartmapEvictionPolicy,
+			ProbeCandidatePages: conf.SmartmapProbeCandidatePages,
+			ProbeEvictPages:     conf.SmartmapProbeEvictPages,
+			ProbeMonitorMillis:  conf.SmartmapProbeMonitorMillis,
 		})
 		if err != nil {
 			logger.Fatalf("smartmap socket: %s", err)

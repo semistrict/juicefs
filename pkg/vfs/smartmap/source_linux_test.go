@@ -49,6 +49,23 @@ func TestCaptureUFFDPageSourceDoesNotCompactFragmentedChunk(t *testing.T) {
 	}
 }
 
+func TestCaptureUFFDPageSourceDedupesZeroPagesAcrossOffsets(t *testing.T) {
+	jfs, _ := createTestVFS(nil, "")
+	ctx := vfs.NewLogContext(meta.Background())
+	ino := createSparseVFSFile(t, jfs, ctx, "sparse", 2*uffdHugePageSize)
+
+	first, err := captureUFFDPageSource(jfs, ctx, ino, 2*uffdHugePageSize, 0)
+	require.NoError(t, err)
+	second, err := captureUFFDPageSource(jfs, ctx, ino, 2*uffdHugePageSize, uffdHugePageSize)
+	require.NoError(t, err)
+
+	require.Equal(t, first.key, second.key)
+	require.Len(t, first.slices, 1)
+	require.Len(t, second.slices, 1)
+	require.Equal(t, uint64(0), first.slices[0].Id)
+	require.Equal(t, uint64(0), second.slices[0].Id)
+}
+
 func createFragmentedSmartmapFile(t testing.TB, jfs *vfs.VFS, ctx vfs.LogContext, name string, fragments int) vfs.Ino {
 	t.Helper()
 	entry, fh, st := jfs.Create(ctx, 1, name, 0644, 0, syscall.O_RDWR)
