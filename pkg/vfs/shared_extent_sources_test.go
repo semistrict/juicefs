@@ -12,6 +12,30 @@ import (
 	"github.com/juicedata/juicefs/pkg/utils"
 )
 
+type recordingDataReader struct {
+	inner         DataReader
+	invalidations []recordedInvalidation
+}
+
+type recordedInvalidation struct {
+	inode  Ino
+	off    uint64
+	length uint64
+}
+
+func (r *recordingDataReader) Open(inode Ino, length uint64) FileReader {
+	return r.inner.Open(inode, length)
+}
+
+func (r *recordingDataReader) Truncate(inode Ino, length uint64) {
+	r.inner.Truncate(inode, length)
+}
+
+func (r *recordingDataReader) Invalidate(inode Ino, off, length uint64) {
+	r.invalidations = append(r.invalidations, recordedInvalidation{inode: inode, off: off, length: length})
+	r.inner.Invalidate(inode, off, length)
+}
+
 func TestSharedExtentSourcesSelectsEarliestSharedSource(t *testing.T) {
 	v, _ := createTestVFS(nil, "")
 	base := createSharedExtentSourceFile(t, v, "base")
@@ -142,6 +166,8 @@ func TestSharedExtentSourcesInternalControl(t *testing.T) {
 
 func TestGetMappingPlanCreatesArenaBackedSpans(t *testing.T) {
 	v, _ := createTestVFS(nil, "")
+	recorder := &recordingDataReader{inner: v.reader}
+	v.reader = recorder
 	target := createSharedExtentSourceFile(t, v, "target")
 	writeSharedExtentSourceSlice(t, v, target, 0, 0, 4096)
 
@@ -184,6 +210,50 @@ func TestGetMappingPlanCreatesArenaBackedSpans(t *testing.T) {
 	}
 	if targetSlices[0].Id != arenaSlices[0].Id || targetSlices[0].Off != arenaSlices[0].Off || targetSlices[0].Len != arenaSlices[0].Len {
 		t.Fatalf("arena slice = %+v, want copy of %+v", arenaSlices[0], targetSlices[0])
+	}
+	if got := recorder.invalidations; len(got) != 1 || got[0].inode != resp.ArenaIno || got[0].off != 0 || got[0].length != 4096 {
+		t.Fatalf("arena invalidations = %+v, want one 4 KiB copied range", got)
+	}
+}
+
+func TestGetMappingPlanReusesArenaOffsetForSharedSlices(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	base := createSharedExtentSourceFile(t, v, "base")
+	clone1 := createSharedExtentSourceFile(t, v, "clone1")
+	clone2 := createSharedExtentSourceFile(t, v, "clone2")
+	writeSharedExtentSourceSlice(t, v, base, 0, 0, 16<<10)
+	copySharedExtentSourceRange(t, v, base, clone1, 0, 0, 16<<10)
+	copySharedExtentSourceRange(t, v, base, clone2, 0, 0, 16<<10)
+
+	resp1, eno := v.GetMappingPlan(meta.Background(), &MappingPlanRequest{
+		Target: clone1,
+		Off:    0,
+		Len:    16 << 10,
+	})
+	if eno != 0 {
+		t.Fatal(eno)
+	}
+	resp2, eno := v.GetMappingPlan(meta.Background(), &MappingPlanRequest{
+		Target: clone2,
+		Off:    0,
+		Len:    16 << 10,
+	})
+	if eno != 0 {
+		t.Fatal(eno)
+	}
+	if len(resp1.Spans) != 1 || len(resp2.Spans) != 1 {
+		t.Fatalf("spans resp1=%+v resp2=%+v, want one span each", resp1.Spans, resp2.Spans)
+	}
+	if resp1.Spans[0].SourceOff != resp2.Spans[0].SourceOff {
+		t.Fatalf("shared clones mapped to different arena offsets: %d != %d", resp1.Spans[0].SourceOff, resp2.Spans[0].SourceOff)
+	}
+
+	var attr meta.Attr
+	if eno := v.Meta.GetAttr(meta.Background(), resp1.ArenaIno, &attr); eno != 0 {
+		t.Fatal(eno)
+	}
+	if attr.Length > patchworkArenaAlign {
+		t.Fatalf("arena length = %d, want one aligned allocation", attr.Length)
 	}
 }
 

@@ -332,7 +332,9 @@ func (v *VFS) copyPatchworkArenaRanges(ctx meta.Context, target, arena Ino, jobs
 	case st := <-errCh:
 		return st
 	default:
-		v.reader.Invalidate(arena, 0, v.patchworkArenaNext)
+		for _, job := range jobs {
+			v.reader.Invalidate(arena, job.dstOff, job.len)
+		}
 		v.invalidateAttr(arena)
 		return 0
 	}
