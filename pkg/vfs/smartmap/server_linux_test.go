@@ -418,6 +418,136 @@ func TestUFFDSharedBackgroundReclaimDoesNotBatchDifferentScores(t *testing.T) {
 	require.Equal(t, uint64(uffdHugePageSize), targets[0].ranges[0].FileOffset)
 }
 
+func TestUFFDSharedSyncedExclusivePageRefreshDropsOldSlot(t *testing.T) {
+	fd, err := unix.MemfdCreate("smartmap-refresh-test", unix.MFD_CLOEXEC)
+	require.NoError(t, err)
+	require.NoError(t, unix.Ftruncate(fd, uffdHugePageSize))
+
+	cache := newUFFDSharedCache()
+	defer cache.close()
+	cache.fd = fd
+	cache.next = uffdHugePageSize
+	cache.resident = 1
+	cache.free = []uint64{uffdHugePageSize}
+
+	page := &uffdSharedPage{
+		key:       "old-source",
+		shmOff:    0,
+		source:    uffdPageSource{key: "old-source"},
+		refs:      1,
+		populated: true,
+	}
+	page.cond = sync.NewCond(&cache.mu)
+	cache.pages[page.key] = page
+	memory := &uffdMemory{pages: map[uint64]*uffdSharedPage{0: page}}
+
+	refreshed, err := cache.refreshExclusiveSyncedPage(memory, 0, uffdPageSource{key: "new-source"})
+	require.NoError(t, err)
+	require.True(t, refreshed)
+	require.Nil(t, cache.pages["old-source"])
+	require.Same(t, page, cache.pages["new-source"])
+	require.Same(t, page, memory.pages[0])
+	require.Equal(t, "new-source", page.source.key)
+	require.False(t, page.populated)
+	require.Equal(t, 0, cache.resident)
+	require.Equal(t, uint64(0), page.shmOff)
+	require.Equal(t, []uint64{uint64(uffdHugePageSize)}, cache.free)
+}
+
+func TestUFFDSharedSyncedSharedPageIsNotDropped(t *testing.T) {
+	cache := newUFFDSharedCache()
+	defer cache.close()
+	cache.resident = 1
+
+	page := &uffdSharedPage{
+		key:       "shared-source",
+		source:    uffdPageSource{key: "shared-source"},
+		refs:      2,
+		populated: true,
+	}
+	page.cond = sync.NewCond(&cache.mu)
+	cache.pages[page.key] = page
+	memory := &uffdMemory{pages: map[uint64]*uffdSharedPage{0: page}}
+
+	refreshed, err := cache.refreshExclusiveSyncedPage(memory, 0, uffdPageSource{key: "new-source"})
+	require.NoError(t, err)
+	require.False(t, refreshed)
+	require.Same(t, page, cache.pages["shared-source"])
+	require.Nil(t, cache.pages["new-source"])
+	require.Equal(t, "shared-source", page.source.key)
+	require.True(t, page.populated)
+	require.Equal(t, 1, cache.resident)
+}
+
+func TestUFFDSharedSyncedSourceKeyCollisionKeepsLiveSlot(t *testing.T) {
+	fd, err := unix.MemfdCreate("smartmap-refresh-collision-test", unix.MFD_CLOEXEC)
+	require.NoError(t, err)
+	require.NoError(t, unix.Ftruncate(fd, 2*uffdHugePageSize))
+
+	cache := newUFFDSharedCache()
+	defer cache.close()
+	cache.fd = fd
+	cache.next = 2 * uffdHugePageSize
+	cache.resident = 2
+
+	exclusive := &uffdSharedPage{
+		key:       "old-source",
+		shmOff:    0,
+		source:    uffdPageSource{key: "old-source"},
+		refs:      1,
+		populated: true,
+	}
+	exclusive.cond = sync.NewCond(&cache.mu)
+	existing := &uffdSharedPage{
+		key:       "leaf-source",
+		shmOff:    uffdHugePageSize,
+		source:    uffdPageSource{key: "leaf-source"},
+		refs:      1,
+		populated: true,
+	}
+	existing.cond = sync.NewCond(&cache.mu)
+	cache.pages[exclusive.key] = exclusive
+	cache.pages[existing.key] = existing
+	memory := &uffdMemory{pages: map[uint64]*uffdSharedPage{0: exclusive}}
+	flushedSource := uffdPageSource{
+		inode:      42,
+		chunkIndex: 7,
+		offset:     4096,
+		slices:     []meta.Slice{{Id: 99, Size: 8192, Len: 8192}},
+		key:        "leaf-source",
+	}
+
+	refreshed, err := cache.refreshExclusiveSyncedPage(memory, 0, flushedSource)
+	require.NoError(t, err)
+	require.True(t, refreshed)
+	require.Same(t, existing, cache.pages["leaf-source"])
+	require.Same(t, exclusive, memory.pages[0])
+	require.NotEqual(t, "leaf-source", exclusive.key)
+	require.Same(t, exclusive, cache.pages[exclusive.key])
+	require.Equal(t, flushedSource.inode, exclusive.source.inode)
+	require.Equal(t, flushedSource.chunkIndex, exclusive.source.chunkIndex)
+	require.Equal(t, flushedSource.offset, exclusive.source.offset)
+	require.Equal(t, flushedSource.slices, exclusive.source.slices)
+	require.Equal(t, exclusive.key, exclusive.source.key)
+	require.Equal(t, uint64(0), exclusive.shmOff)
+	require.False(t, exclusive.populated)
+	require.Equal(t, 1, cache.resident)
+}
+
+func TestUFFDSharedSyncedRejectsMismatchedSharedMemoryOffset(t *testing.T) {
+	page := &uffdSharedPage{shmOff: uffdHugePageSize}
+	session := &uffdSharedSession{
+		memory: &uffdMemory{pages: map[uint64]*uffdSharedPage{0: page}},
+	}
+
+	err := session.handleSynced([]uffdControlRange{{
+		FileOffset: 0,
+		Length:     uffdHugePageSize,
+		ShmOffset:  0,
+	}})
+	require.ErrorContains(t, err, "shared memory offset")
+}
+
 func newTestUFFDBackgroundReclaimCache(pagesCount int) (*uffdSharedCache, []*uffdSharedPage) {
 	cache := newUFFDSharedCache(uffdSharedCacheOptions{maxResidentPages: pagesCount})
 	session := &uffdSharedSession{}

@@ -11,6 +11,7 @@ pub const TYPE_ACK: &str = "ack";
 pub const TYPE_RELEASE: &str = "release";
 pub const TYPE_PROBE: &str = "probe";
 pub const TYPE_WRITE_FAULT: &str = "write_fault";
+pub const TYPE_SYNCED: &str = "synced";
 
 pub const FD_MEMORY: &str = "memory";
 pub const FD_UFFD: &str = "uffd";
@@ -83,6 +84,14 @@ impl Frame {
             ok: Some(ok),
             error: err.unwrap_or_default(),
             released,
+            ..Self::default()
+        }
+    }
+
+    pub fn synced(ranges: Vec<ControlRange>) -> Self {
+        Self {
+            kind: TYPE_SYNCED.into(),
+            ranges,
             ..Self::default()
         }
     }

@@ -187,6 +187,69 @@ func TestGetMappingPlanCreatesArenaBackedSpans(t *testing.T) {
 	}
 }
 
+func TestGetMappingPlanMapsFragmentedHugeBlockFromLeaf(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	target := createSharedExtentSourceFile(t, v, "target")
+	writeSharedExtentSourceSlice(t, v, target, 0, 0, patchworkArenaAlign)
+	writeSharedExtentSourceSlice(t, v, target, 64<<10, 0, 4096)
+
+	resp, eno := v.GetMappingPlan(meta.Background(), &MappingPlanRequest{
+		Target: target,
+		Off:    0,
+		Len:    patchworkArenaAlign,
+	})
+	if eno != 0 {
+		t.Fatal(eno)
+	}
+	want := []SharedExtentSourceSpan{{
+		Off:         0,
+		Len:         patchworkArenaAlign,
+		SourceIndex: patchworkLeafSourceIndex,
+		SourceIno:   target,
+		SourceOff:   0,
+	}}
+	if !reflect.DeepEqual(withoutSliceIdentity(resp.Spans), want) {
+		t.Fatalf("spans = %+v, want %+v", resp.Spans, want)
+	}
+
+	var attr meta.Attr
+	if eno := v.Meta.GetAttr(meta.Background(), resp.ArenaIno, &attr); eno != 0 {
+		t.Fatal(eno)
+	}
+	if attr.Length != 0 {
+		t.Fatalf("arena length = %d, want 0", attr.Length)
+	}
+}
+
+func TestGetMappingPlanMapsMixedHoleHugeBlockFromLeaf(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	ctx := NewLogContext(meta.Background())
+	target := createSharedExtentSourceFile(t, v, "target")
+	writeSharedExtentSourceSlice(t, v, target, 64<<10, 0, 4096)
+	if eno := v.Truncate(ctx, target, int64(patchworkArenaAlign), 0, &meta.Attr{}); eno != 0 {
+		t.Fatal(eno)
+	}
+
+	resp, eno := v.GetMappingPlan(meta.Background(), &MappingPlanRequest{
+		Target: target,
+		Off:    0,
+		Len:    patchworkArenaAlign,
+	})
+	if eno != 0 {
+		t.Fatal(eno)
+	}
+	want := []SharedExtentSourceSpan{{
+		Off:         0,
+		Len:         patchworkArenaAlign,
+		SourceIndex: patchworkLeafSourceIndex,
+		SourceIno:   target,
+		SourceOff:   0,
+	}}
+	if !reflect.DeepEqual(withoutSliceIdentity(resp.Spans), want) {
+		t.Fatalf("spans = %+v, want %+v", resp.Spans, want)
+	}
+}
+
 func withoutSliceIdentity(spans []SharedExtentSourceSpan) []SharedExtentSourceSpan {
 	out := append([]SharedExtentSourceSpan(nil), spans...)
 	for i := range out {

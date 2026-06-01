@@ -98,6 +98,7 @@ type uffdMemory struct {
 	path     string
 	inode    vfs.Ino
 	size     uint64
+	fileLen  uint64
 	extents  []UFFDExtent
 	pages    map[uint64]*uffdSharedPage
 	sessions int
@@ -315,11 +316,12 @@ func (c *uffdSharedCache) openMappedFile(v *vfs.VFS, ctx vfs.LogContext, reqPath
 
 	pageCount := int(size / uffdHugePageSize)
 	memory := &uffdMemory{
-		inode:  entry.Inode,
-		path:   p,
-		size:   size,
-		pages:  make(map[uint64]*uffdSharedPage, pageCount),
-		active: make(map[*uffdSharedSession]struct{}),
+		inode:   entry.Inode,
+		path:    p,
+		size:    size,
+		fileLen: attr.Length,
+		pages:   make(map[uint64]*uffdSharedPage, pageCount),
+		active:  make(map[*uffdSharedSession]struct{}),
 	}
 	memory.extents = make([]UFFDExtent, 0, pageCount)
 	for off := uint64(0); off < size; off += uffdHugePageSize {
@@ -487,6 +489,63 @@ func (c *uffdSharedCache) releasePageLocked(page *uffdSharedPage) error {
 	return nil
 }
 
+func (c *uffdSharedCache) refreshExclusiveSyncedPage(memory *uffdMemory, fileOff uint64, source uffdPageSource) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	page := memory.pages[fileOff]
+	if page == nil || page.refs != 1 || c.pages[page.key] != page {
+		return false, nil
+	}
+
+	oldKey := page.key
+	oldSource := page.source
+	if oldKey != source.key {
+		delete(c.pages, oldKey)
+		source.key = c.uniqueSyncedSourceKeyLocked(source.key, page)
+		page.key = source.key
+		c.pages[page.key] = page
+	}
+	page.source = source
+
+	if page.populated {
+		if err := c.discardSlotLocked(page.shmOff); err != nil {
+			if oldKey != page.key {
+				delete(c.pages, page.key)
+				page.key = oldKey
+				c.pages[oldKey] = page
+			}
+			page.source = oldSource
+			return false, err
+		}
+		if c.resident > 0 {
+			c.resident--
+		}
+	}
+	page.populated = false
+	page.loading = false
+	page.evicting = false
+	page.evictedAt = 0
+	page.protected = 0
+	page.err = nil
+	c.clearProbeLocked(page)
+	page.cond.Broadcast()
+	c.reclaimCond.Broadcast()
+	return true, nil
+}
+
+func (c *uffdSharedCache) uniqueSyncedSourceKeyLocked(key string, page *uffdSharedPage) string {
+	if existing := c.pages[key]; existing == nil || existing == page {
+		return key
+	}
+	for i := 0; ; i++ {
+		candidate := fmt.Sprintf("%s;smartmap-slot:%d:%d", key, page.shmOff, i)
+		if c.pages[candidate] == nil {
+			return candidate
+		}
+	}
+}
+
 func (c *uffdSharedCache) discardSlotLocked(shmOff uint64) error {
 	if c.fd < 0 {
 		return nil
@@ -635,6 +694,11 @@ func (s *uffdSharedSession) poll() error {
 		if hasPollEvent(pollFds[3].Revents, unix.POLLERR|unix.POLLNVAL) {
 			return fmt.Errorf("shared uffd request socket poll error: revents=%#x", pollFds[3].Revents)
 		}
+		if hasPollEvent(pollFds[3].Revents, unix.POLLIN) {
+			if err := s.handleClientFrame(); err != nil {
+				return err
+			}
+		}
 		if hasPollEvent(pollFds[0].Revents, unix.POLLHUP) {
 			return nil
 		}
@@ -700,10 +764,57 @@ func (s *uffdSharedSession) handleFault(pf *uffdPagefault) error {
 	if err := s.populatePage(page); err != nil {
 		return err
 	}
+	if err := s.continueCleanReadFault(pageAddr, pf); err == nil {
+		return s.maybeStartProbeRound(page)
+	} else if !errors.Is(err, unix.EINVAL) {
+		return err
+	}
 	if err := s.copyFaultFromPage(pageAddr, page, pf); err != nil {
 		return err
 	}
 	return s.maybeStartProbeRound(page)
+}
+
+func (s *uffdSharedSession) handleClientFrame() error {
+	frame, fds, err := s.conn.readFrame()
+	if err != nil {
+		return err
+	}
+	if len(fds) != 0 {
+		closeUFFDSharedFDs(fds)
+		return fmt.Errorf("unexpected smartmap client frame fds: %d", len(fds))
+	}
+	return s.handleClientNotification(frame)
+}
+
+func (s *uffdSharedSession) handleClientNotification(frame smartmapFrame) error {
+	switch frame.Type {
+	case smartmapFrameSynced:
+		return s.handleSynced(frame.Ranges)
+	default:
+		return fmt.Errorf("unexpected smartmap client frame type=%s", frame.Type)
+	}
+}
+
+func (s *uffdSharedSession) handleSynced(ranges []uffdControlRange) error {
+	for _, r := range ranges {
+		if r.FileOffset%uffdHugePageSize != 0 || r.Length != uffdHugePageSize {
+			return fmt.Errorf("synced range [%d, %d) is not one 2 MiB page", r.FileOffset, r.FileOffset+r.Length)
+		}
+		if page := s.memory.pages[r.FileOffset]; page == nil {
+			return fmt.Errorf("synced range file offset %d is outside shared memory layout", r.FileOffset)
+		} else if page.shmOff != r.ShmOffset {
+			return fmt.Errorf("synced range file offset %d has shared memory offset %d, want %d", r.FileOffset, r.ShmOffset, page.shmOff)
+		}
+		source, err := captureUFFDPageSource(s.v, s.ctx, s.memory.inode, s.memory.fileLen, r.FileOffset)
+		if err != nil {
+			return err
+		}
+		if _, err := s.cache.refreshExclusiveSyncedPage(s.memory, r.FileOffset, source); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *uffdSharedSession) continueCleanReadFault(pageAddr uintptr, pf *uffdPagefault) error {
@@ -1503,24 +1614,32 @@ func (s *uffdSharedSession) requestControl(messageType string, ranges []uffdCont
 	if err := s.conn.writeFrame(smartmapFrame{Type: messageType, Ranges: ranges}); err != nil {
 		return smartmapFrame{}, fmt.Errorf("send smartmap %s request: %w", messageType, err)
 	}
-	ack, fds, err := s.conn.readFrame()
-	if err != nil {
-		return smartmapFrame{}, fmt.Errorf("read smartmap %s ack: %w", messageType, err)
-	}
-	if len(fds) != 0 {
-		closeUFFDSharedFDs(fds)
-		return smartmapFrame{}, fmt.Errorf("unexpected smartmap %s ack fds: %d", messageType, len(fds))
-	}
-	if ack.Type != smartmapFrameAck {
-		return smartmapFrame{}, fmt.Errorf("unexpected smartmap %s ack type=%s", messageType, ack.Type)
-	}
-	if ack.OK == nil || !*ack.OK {
-		if ack.Error == "" {
-			ack.Error = fmt.Sprintf("client rejected smartmap %s", messageType)
+	for {
+		ack, fds, err := s.conn.readFrame()
+		if err != nil {
+			return smartmapFrame{}, fmt.Errorf("read smartmap %s ack: %w", messageType, err)
 		}
-		return smartmapFrame{}, errors.New(ack.Error)
+		if len(fds) != 0 {
+			closeUFFDSharedFDs(fds)
+			return smartmapFrame{}, fmt.Errorf("unexpected smartmap %s ack fds: %d", messageType, len(fds))
+		}
+		if ack.Type == smartmapFrameSynced {
+			if err := s.handleClientNotification(ack); err != nil {
+				return smartmapFrame{}, err
+			}
+			continue
+		}
+		if ack.Type != smartmapFrameAck {
+			return smartmapFrame{}, fmt.Errorf("unexpected smartmap %s ack type=%s", messageType, ack.Type)
+		}
+		if ack.OK == nil || !*ack.OK {
+			if ack.Error == "" {
+				ack.Error = fmt.Sprintf("client rejected smartmap %s", messageType)
+			}
+			return smartmapFrame{}, errors.New(ack.Error)
+		}
+		return ack, nil
 	}
-	return ack, nil
 }
 
 func (s *uffdSharedSession) readSharedPage(buf []byte, source uffdPageSource) error {

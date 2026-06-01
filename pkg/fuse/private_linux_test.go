@@ -144,23 +144,59 @@ type fuseUFFDClientState struct {
 	alternate string
 	client    *rustclient.Client
 	evictions chan fuseUFFDControlMessage
-	mu        sync.Mutex
-	cond      *sync.Cond
-	pauses    int
-	resumes   int
-	syncing   bool
-	synced    map[uint64]bool
-	resume    *fuseUFFDResumeWrite
+	mutator   *fuseUFFDMutator
+	syncMu    sync.Mutex
 }
 
 type fuseRustSmartmapControlHandler struct {
 	state *fuseUFFDClientState
 }
 
-type fuseUFFDResumeWrite struct {
-	offset uint64
-	value  byte
-	done   chan error
+type fuseUFFDMutator struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	paused  bool
+	pauses  int
+	resumes int
+}
+
+func newFuseUFFDMutator() *fuseUFFDMutator {
+	m := &fuseUFFDMutator{}
+	m.cond = sync.NewCond(&m.mu)
+	return m
+}
+
+func (m *fuseUFFDMutator) pause() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.paused = true
+	m.pauses++
+}
+
+func (m *fuseUFFDMutator) start() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.paused = false
+	m.resumes++
+	m.cond.Broadcast()
+}
+
+func (m *fuseUFFDMutator) withRunning(fn func() error) error {
+	m.mu.Lock()
+	for m.paused {
+		m.cond.Wait()
+	}
+	defer m.mu.Unlock()
+	return fn()
+}
+
+func (m *fuseUFFDMutator) pauseCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pauses != m.resumes {
+		return -1
+	}
+	return m.pauses
 }
 
 func TestUFFDPrivatePeriodicWritebackThroughMountedFuse(t *testing.T) {
@@ -481,7 +517,7 @@ func TestUFFDSyncFlushesOnlyPagesDirtyAtSnapshot(t *testing.T) {
 	requireFuseUFFDClientResult(t, result)
 }
 
-func TestUFFDSyncWriteDuringBackgroundFlushIsNextGenerationDirty(t *testing.T) {
+func TestUFFDSyncStoppedMutatorFlushesThenTracksLaterWrite(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping real FUSE/userfaultfd integration test in short mode")
 	}
@@ -502,10 +538,14 @@ func TestUFFDSyncWriteDuringBackgroundFlushIsNextGenerationDirty(t *testing.T) {
 		Actions: []fuseUFFDClientAction{
 			{Op: "read", Offset: 0, Want: fuseUFFDDeterministicByte(0)},
 			{Op: "write", Offset: 0, Value: firstByte},
-			{Op: "sync_with_resume_write", Offset: 0, Value: secondByte},
-			{Op: "expect_file_byte", Offset: 0, Want: firstByte},
-			{Op: "read", Offset: 0, Want: secondByte},
 			{Op: "sync"},
+			{Op: "expect_pause_count", Count: 1},
+			{Op: "expect_file_byte", Offset: 0, Want: firstByte},
+			{Op: "write", Offset: 0, Value: secondByte},
+			{Op: "read", Offset: 0, Want: secondByte},
+			{Op: "expect_file_byte", Offset: 0, Want: firstByte},
+			{Op: "sync"},
+			{Op: "expect_pause_count", Count: 2},
 			{Op: "expect_file_byte", Offset: 0, Want: secondByte},
 		},
 	})
@@ -804,6 +844,7 @@ func runFuseUFFDClientScript(script fuseUFFDClientScript) (result fuseUFFDClient
 		writeback: script.WritebackPath,
 		alternate: script.AlternatePath,
 		evictions: make(chan fuseUFFDControlMessage, 8),
+		mutator:   newFuseUFFDMutator(),
 	}
 	handler := &fuseRustSmartmapControlHandler{state: state}
 	client, err := rustclient.Open(script.Sock, script.Path, script.Size, 0, handler)
@@ -889,21 +930,6 @@ func (h *fuseRustSmartmapControlHandler) Probe(ranges []rustclient.ControlRange)
 }
 
 func (h *fuseRustSmartmapControlHandler) WriteFault(ranges []rustclient.ControlRange) error {
-	h.state.mu.Lock()
-	defer h.state.mu.Unlock()
-	for h.state.syncing {
-		allSynced := true
-		for _, r := range ranges {
-			if !h.state.synced[r.FileOffset] {
-				allSynced = false
-				break
-			}
-		}
-		if allSynced {
-			return nil
-		}
-		h.state.cond.Wait()
-	}
 	return nil
 }
 
@@ -981,27 +1007,33 @@ func (s *fuseUFFDClientState) runActions(actions []fuseUFFDClientAction) error {
 	for _, action := range actions {
 		switch action.Op {
 		case "read":
-			if action.Offset >= uint64(len(s.mapped)) {
-				return fmt.Errorf("read offset %d is outside mapping length %d", action.Offset, len(s.mapped))
-			}
-			if got := s.mapped[int(action.Offset)]; got != action.Want {
-				return fmt.Errorf("read byte at %d: got %d want %d", action.Offset, got, action.Want)
+			if err := s.mutator.withRunning(func() error {
+				if action.Offset >= uint64(len(s.mapped)) {
+					return fmt.Errorf("read offset %d is outside mapping length %d", action.Offset, len(s.mapped))
+				}
+				if got := s.mapped[int(action.Offset)]; got != action.Want {
+					return fmt.Errorf("read byte at %d: got %d want %d", action.Offset, got, action.Want)
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
 		case "write":
-			if action.Offset >= uint64(len(s.mapped)) {
-				return fmt.Errorf("write offset %d is outside mapping length %d", action.Offset, len(s.mapped))
+			if err := s.mutator.withRunning(func() error {
+				if action.Offset >= uint64(len(s.mapped)) {
+					return fmt.Errorf("write offset %d is outside mapping length %d", action.Offset, len(s.mapped))
+				}
+				s.mapped[int(action.Offset)] = action.Value
+				return nil
+			}); err != nil {
+				return err
 			}
-			s.mapped[int(action.Offset)] = action.Value
 		case "expect_eviction":
 			if err := s.expectEviction(action.Offset); err != nil {
 				return err
 			}
 		case "sync":
 			if err := s.syncDirty(); err != nil {
-				return err
-			}
-		case "sync_with_resume_write":
-			if err := s.syncWithResumeWrite(action.Offset, action.Value); err != nil {
 				return err
 			}
 		case "sync_expect_error":
@@ -1037,103 +1069,19 @@ func (s *fuseUFFDClientState) syncDirty() error {
 	return s.syncPath(s.writeback)
 }
 
-func (s *fuseUFFDClientState) syncWithResumeWrite(off uint64, value byte) error {
-	resume := &fuseUFFDResumeWrite{offset: off, value: value, done: make(chan error, 1)}
-	s.mu.Lock()
-	s.resume = resume
-	s.mu.Unlock()
-	err := s.syncDirty()
-	s.mu.Lock()
-	if s.resume == resume {
-		s.resume = nil
-	}
-	s.mu.Unlock()
-	select {
-	case writeErr := <-resume.done:
-		if err != nil {
-			return err
-		}
-		return writeErr
-	case <-time.After(5 * time.Second):
-		if err != nil {
-			return err
-		}
-		return errors.New("timed out waiting for resume write")
-	}
-}
-
 func (s *fuseUFFDClientState) syncPath(path string) error {
 	if s.client == nil {
 		return errors.New("smartmap client is missing")
 	}
-	s.mu.Lock()
-	s.syncing = true
-	s.synced = make(map[uint64]bool)
-	if s.cond == nil {
-		s.cond = sync.NewCond(&s.mu)
-	}
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.syncing = false
-		s.cond.Broadcast()
-		s.mu.Unlock()
-	}()
-	return s.client.Sync(path, s)
-}
-
-func (s *fuseUFFDClientState) PauseMutator() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pauses++
-	return nil
-}
-
-func (s *fuseUFFDClientState) ResumeMutator() error {
-	s.mu.Lock()
-	s.resumes++
-	resume := s.resume
-	s.resume = nil
-	mapped := s.mapped
-	s.mu.Unlock()
-	if resume != nil {
-		go func() {
-			idx, err := checkedFuseMappedIndex(mapped, resume.offset)
-			if err == nil {
-				mapped[idx] = resume.value
-			}
-			resume.done <- err
-		}()
-	}
-	return nil
-}
-
-func (s *fuseUFFDClientState) PageSynced(offset uint64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.synced != nil {
-		s.synced[offset] = true
-	}
-	if s.cond != nil {
-		s.cond.Broadcast()
-	}
-	return nil
-}
-
-func checkedFuseMappedIndex(mapped []byte, off uint64) (int, error) {
-	if off >= uint64(len(mapped)) {
-		return 0, fmt.Errorf("mapped offset %d is outside range length %d", off, len(mapped))
-	}
-	return int(off), nil
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	s.mutator.pause()
+	defer s.mutator.start()
+	return s.client.Sync(path, nil)
 }
 
 func (s *fuseUFFDClientState) pauseCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pauses != s.resumes {
-		return -1
-	}
-	return s.pauses
+	return s.mutator.pauseCount()
 }
 
 func (s *fuseUFFDClientState) expectEviction(off uint64) error {

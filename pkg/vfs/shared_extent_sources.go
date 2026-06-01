@@ -45,6 +45,7 @@ type MappingPlanRequest struct {
 type MappingPlanResponse struct {
 	ArenaPath string                   `json:"arenaPath"`
 	ArenaIno  Ino                      `json:"arenaIno"`
+	TargetIno Ino                      `json:"targetIno"`
 	Spans     []SharedExtentSourceSpan `json:"spans"`
 }
 
@@ -55,6 +56,8 @@ type patchworkArenaCopyJob struct {
 }
 
 const patchworkArenaAlign = 2 * 1024 * 1024
+const patchworkArenaSourceIndex = 0
+const patchworkLeafSourceIndex = 1
 
 type sharedExtentSliceSpan struct {
 	start uint64
@@ -93,11 +96,12 @@ func (v *VFS) GetMappingPlan(ctx meta.Context, req *MappingPlanRequest) (*Mappin
 	if st != 0 {
 		return nil, st
 	}
+	spans = coarsenFragmentedMappingBlocks(spans, req.Target, targetAttr.Length, req.Off, req.Len)
 	if st := v.populatePatchworkArena(ctx, req.Target, arenaIno, spans); st != 0 {
 		return nil, st
 	}
 	arenaPath := filepath.Join(v.Conf.Mountpoint, ".patchwork", "arena", "extents")
-	return &MappingPlanResponse{ArenaPath: arenaPath, ArenaIno: arenaIno, Spans: spans}, 0
+	return &MappingPlanResponse{ArenaPath: arenaPath, ArenaIno: arenaIno, TargetIno: req.Target, Spans: spans}, 0
 }
 
 func (v *VFS) ensurePatchworkArenaFile(ctx meta.Context) (Ino, syscall.Errno) {
@@ -169,7 +173,7 @@ func (v *VFS) populatePatchworkArena(ctx meta.Context, target, arena Ino, spans 
 	var jobs []patchworkArenaCopyJob
 	for i := range spans {
 		span := &spans[i]
-		if span.SourceIndex < 0 {
+		if span.SourceIndex != patchworkArenaSourceIndex {
 			continue
 		}
 		key := fmt.Sprintf("%d:%d:%d", span.SliceID, span.SliceOff, span.Len)
@@ -185,6 +189,104 @@ func (v *VFS) populatePatchworkArena(ctx meta.Context, target, arena Ino, spans 
 		span.SourceOff = dstOff
 	}
 	return v.copyPatchworkArenaRanges(ctx, target, arena, jobs)
+}
+
+func coarsenFragmentedMappingBlocks(spans []SharedExtentSourceSpan, target Ino, targetLength, off, length uint64) []SharedExtentSourceSpan {
+	if len(spans) == 0 || length == 0 || off+length < off {
+		return spans
+	}
+	end := off + length
+	directBlocks := fragmentedFullHugeBlocks(spans, targetLength, off, end)
+	if len(directBlocks) == 0 {
+		return spans
+	}
+
+	out := make([]SharedExtentSourceSpan, 0, len(spans))
+	i := 0
+	cursor := off
+	for cursor < end {
+		if directBlocks[cursor] {
+			appendSharedExtentSourceSpanSlice(&out, directLeafSpan(target, cursor, patchworkArenaAlign))
+			cursor += patchworkArenaAlign
+			for i < len(spans) && spans[i].Off+spans[i].Len <= cursor {
+				i++
+			}
+			continue
+		}
+		for i < len(spans) && spans[i].Off+spans[i].Len <= cursor {
+			i++
+		}
+		if i >= len(spans) || spans[i].Off > cursor {
+			break
+		}
+		stop := min(spans[i].Off+spans[i].Len, end)
+		nextDirect := nextDirectBlockStart(directBlocks, cursor, stop)
+		if nextDirect != 0 {
+			stop = nextDirect
+		}
+		appendSharedExtentSourceSpanSlice(&out, sliceSharedExtentSourceSpan(spans[i], cursor, stop))
+		cursor = stop
+	}
+	return out
+}
+
+func fragmentedFullHugeBlocks(spans []SharedExtentSourceSpan, targetLength, off, end uint64) map[uint64]bool {
+	first := alignUp(off, patchworkArenaAlign)
+	direct := map[uint64]bool{}
+	for blockStart := first; blockStart+patchworkArenaAlign <= end && blockStart+patchworkArenaAlign <= targetLength; blockStart += patchworkArenaAlign {
+		blockEnd := blockStart + patchworkArenaAlign
+		count := 0
+		for _, span := range spans {
+			spanEnd := span.Off + span.Len
+			if spanEnd <= blockStart {
+				continue
+			}
+			if span.Off >= blockEnd {
+				break
+			}
+			count++
+			if count > 1 {
+				direct[blockStart] = true
+				break
+			}
+		}
+	}
+	return direct
+}
+
+func nextDirectBlockStart(directBlocks map[uint64]bool, start, stop uint64) uint64 {
+	for blockStart := alignUp(start, patchworkArenaAlign); blockStart < stop; blockStart += patchworkArenaAlign {
+		if directBlocks[blockStart] {
+			return blockStart
+		}
+	}
+	return 0
+}
+
+func sliceSharedExtentSourceSpan(span SharedExtentSourceSpan, start, stop uint64) SharedExtentSourceSpan {
+	if start == span.Off && stop == span.Off+span.Len {
+		return span
+	}
+	delta := start - span.Off
+	span.Off = start
+	span.Len = stop - start
+	if span.SourceIndex >= 0 {
+		span.SourceOff += delta
+	}
+	if span.SliceID != 0 {
+		span.SliceOff += delta
+	}
+	return span
+}
+
+func directLeafSpan(target Ino, off, length uint64) SharedExtentSourceSpan {
+	return SharedExtentSourceSpan{
+		Off:         off,
+		Len:         length,
+		SourceIndex: patchworkLeafSourceIndex,
+		SourceIno:   target,
+		SourceOff:   off,
+	}
 }
 
 func (v *VFS) copyPatchworkArenaRanges(ctx meta.Context, target, arena Ino, jobs []patchworkArenaCopyJob) syscall.Errno {

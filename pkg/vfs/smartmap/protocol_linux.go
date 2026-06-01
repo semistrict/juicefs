@@ -31,6 +31,7 @@ const (
 	smartmapFrameRelease    = "release"
 	smartmapFrameProbe      = "probe"
 	smartmapFrameWriteFault = "write_fault"
+	smartmapFrameSynced     = "synced"
 
 	smartmapFDMemory = "memory"
 	smartmapFDUFFD   = "uffd"

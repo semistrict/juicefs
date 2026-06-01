@@ -93,13 +93,17 @@ func getMappingPlan(ctx *cli.Context) error {
 		Sources: []mappingPlanSource{{
 			Ino:  uint64(resp.ArenaIno),
 			Path: arenaPath,
+		}, {
+			Ino:  uint64(targetIno),
+			Path: target,
 		}},
 	}
 	for _, span := range resp.Spans {
 		out := mappingPlanSpan{Off: span.Off, Len: span.Len}
-		if span.SourceIndex < 0 {
+		switch span.SourceIndex {
+		case -1:
 			out.Backing = mappingPlanBacking{Kind: "zero"}
-		} else {
+		case 0:
 			out.Backing = mappingPlanBacking{
 				Kind:        "file",
 				Path:        arenaPath,
@@ -107,6 +111,16 @@ func getMappingPlan(ctx *cli.Context) error {
 				SourceIndex: 0,
 				SourceIno:   uint64(resp.ArenaIno),
 			}
+		case 1:
+			out.Backing = mappingPlanBacking{
+				Kind:        "file",
+				Path:        target,
+				FileOffset:  span.SourceOff,
+				SourceIndex: 1,
+				SourceIno:   targetIno,
+			}
+		default:
+			return fmt.Errorf("mapping plan returned unsupported source index %d", span.SourceIndex)
 		}
 		plan.Spans = append(plan.Spans, out)
 	}

@@ -13,9 +13,10 @@ use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use mapping::Mapping;
-pub use mapping::{MutatorHooks, NoopMutatorHooks};
+pub use mapping::{MutatorHooks, NoopMutatorHooks, SyncReport, SyncedPage};
 pub use protocol::{ControlRange, Extent};
 use uffd::UserfaultFd;
 
@@ -110,6 +111,7 @@ impl Client {
 
         Ok(SmartMapping {
             stream,
+            write_mu: Mutex::new(()),
             memfd,
             extents: mapped.extents,
             mapping,
@@ -134,6 +136,7 @@ pub trait ControlHandler {
 
 pub struct SmartMapping {
     stream: UnixStream,
+    write_mu: Mutex<()>,
     memfd: File,
     extents: Vec<Extent>,
     mapping: Mapping,
@@ -165,8 +168,30 @@ impl SmartMapping {
         &self,
         writeback_path: P,
         hooks: &mut H,
-    ) -> Result<()> {
+    ) -> Result<SyncReport> {
         self.mapping.sync_dirty(&self.uffd, writeback_path, hooks)
+    }
+
+    pub fn sync_dirty_exclusive<P: AsRef<Path>, H: MutatorHooks>(
+        &self,
+        writeback_path: P,
+        hooks: &mut H,
+    ) -> Result<SyncReport> {
+        let report = self.sync_dirty(writeback_path, hooks)?;
+        self.notify_synced(&report)?;
+        Ok(report)
+    }
+
+    fn notify_synced(&self, report: &SyncReport) -> Result<()> {
+        let ranges = report
+            .written_pages
+            .iter()
+            .map(|page| control_range_for_offset(&self.extents, page.offset))
+            .collect::<Result<Vec<_>>>()?;
+        if !ranges.is_empty() {
+            self.send_frame(&protocol::Frame::synced(ranges))?;
+        }
+        Ok(())
     }
 
     pub fn handle_next_control<H: ControlHandler>(&self, handler: &mut H) -> Result<bool> {
@@ -214,8 +239,7 @@ impl SmartMapping {
             Ok(()) => (true, None),
             Err(e) => (false, Some(e.to_string())),
         };
-        let ack = protocol::Frame::ack(ok, err, released);
-        uds::send_json_with_fds(&self.stream, &ack, &[])?;
+        self.send_frame(&protocol::Frame::ack(ok, err, released))?;
         Ok(true)
     }
 
@@ -223,4 +247,39 @@ impl SmartMapping {
         while self.handle_next_control(handler)? {}
         Ok(())
     }
+
+    fn send_frame(&self, frame: &protocol::Frame) -> Result<()> {
+        send_frame(&self.stream, &self.write_mu, frame)
+    }
+}
+
+fn send_frame(stream: &UnixStream, write_mu: &Mutex<()>, frame: &protocol::Frame) -> Result<()> {
+    let _guard = write_mu
+        .lock()
+        .map_err(|_| Error::Protocol("Smartmap socket write lock poisoned".into()))?;
+    uds::send_json_with_fds(stream, frame, &[])
+}
+
+fn control_range_for_offset(extents: &[Extent], offset: usize) -> Result<ControlRange> {
+    let file_offset =
+        u64::try_from(offset).map_err(|_| Error::Protocol("synced offset too large".into()))?;
+    let end = file_offset
+        .checked_add(HUGE_PAGE_SIZE)
+        .ok_or_else(|| Error::Protocol("synced offset overflows".into()))?;
+    for extent in extents {
+        let extent_end = extent
+            .file_offset
+            .checked_add(extent.length)
+            .ok_or_else(|| Error::Protocol("Smartmap extent overflows".into()))?;
+        if file_offset >= extent.file_offset && end <= extent_end {
+            return Ok(ControlRange {
+                file_offset,
+                length: HUGE_PAGE_SIZE,
+                shm_offset: extent.shm_offset + file_offset - extent.file_offset,
+            });
+        }
+    }
+    Err(Error::Protocol(format!(
+        "synced offset {file_offset} is outside Smartmap extents"
+    )))
 }

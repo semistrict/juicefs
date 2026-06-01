@@ -22,6 +22,18 @@ pub struct Mapping {
     page_size: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SyncReport {
+    pub dirty_pages: usize,
+    pub written_pages: Vec<SyncedPage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncedPage {
+    pub offset: usize,
+    pub length: usize,
+}
+
 impl Mapping {
     pub fn map_private_extents(fd: RawFd, size: u64, extents: &[Extent]) -> Result<Self> {
         if size == 0 || size % HUGE_PAGE_SIZE != 0 {
@@ -50,7 +62,7 @@ impl Mapping {
                     addr as *mut libc::c_void,
                     extent.length as usize,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_FIXED,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE,
                     fd,
                     extent.shm_offset as libc::off_t,
                 )
@@ -128,7 +140,7 @@ impl Mapping {
         uffd: &UserfaultFd,
         writeback_path: P,
         hooks: &mut H,
-    ) -> Result<()> {
+    ) -> Result<SyncReport> {
         if self.len as u64 % HUGE_PAGE_SIZE != 0 {
             return Err(Error::Protocol(
                 "mapping length is not 2 MiB aligned".into(),
@@ -145,8 +157,11 @@ impl Mapping {
         let resume = hooks.resume();
         let dirty = protect_result?;
         resume?;
-        self.flush_pages(uffd, writeback_path, &dirty, hooks)?;
-        Ok(())
+        let written_pages = self.flush_pages(uffd, writeback_path, &dirty, hooks)?;
+        Ok(SyncReport {
+            dirty_pages: dirty.len(),
+            written_pages,
+        })
     }
 
     fn dirty_pages(&self) -> Result<Vec<usize>> {
@@ -206,23 +221,30 @@ impl Mapping {
         writeback_path: P,
         pages: &[usize],
         hooks: &mut H,
-    ) -> Result<()> {
+    ) -> Result<Vec<SyncedPage>> {
         if pages.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(writeback_path)?;
         let data = unsafe { self.as_slice() };
+        let mut page_buf = vec![0_u8; HUGE_PAGE_SIZE as usize];
+        let mut written_pages = Vec::with_capacity(pages.len());
         for off in pages {
             let end = *off + HUGE_PAGE_SIZE as usize;
-            file.write_all_at(&data[*off..end], *off as u64)?;
-            uffd.write_protect(self.ptr as usize + *off, HUGE_PAGE_SIZE as usize, false)?;
+            page_buf.copy_from_slice(&data[*off..end]);
+            file.write_all_at(&page_buf, *off as u64)?;
+            uffd.write_protect(self.ptr as usize + *off, HUGE_PAGE_SIZE as usize, true)?;
             hooks.page_synced(*off)?;
+            written_pages.push(SyncedPage {
+                offset: *off,
+                length: HUGE_PAGE_SIZE as usize,
+            });
         }
         file.sync_all()?;
-        Ok(())
+        Ok(written_pages)
     }
 }
 
@@ -286,3 +308,4 @@ impl Drop for Mapping {
 }
 
 unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}

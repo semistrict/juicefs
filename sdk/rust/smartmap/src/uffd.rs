@@ -6,6 +6,7 @@ use crate::{Result, HUGE_PAGE_SIZE};
 const UFFD_API: u64 = 0xAA;
 const UFFD_FEATURE_MISSING_HUGETLBFS: u64 = 1 << 4;
 const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
+const UFFD_FEATURE_WP_ASYNC: u64 = 1 << 15;
 const UFFDIO_REGISTER_MODE_MISSING: u64 = 1 << 0;
 const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
 const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
@@ -68,10 +69,17 @@ impl UserfaultFd {
         let fd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
         let mut api = UffdioApi {
             api: UFFD_API,
-            features: UFFD_FEATURE_MISSING_HUGETLBFS | UFFD_FEATURE_MINOR_HUGETLBFS,
+            features: UFFD_FEATURE_MISSING_HUGETLBFS
+                | UFFD_FEATURE_MINOR_HUGETLBFS
+                | UFFD_FEATURE_WP_ASYNC,
             ioctls: 0,
         };
-        ioctl(fd.as_raw_fd(), uffdio_api_ioctl(), &mut api)?;
+        ioctl(fd.as_raw_fd(), uffdio_api_ioctl(), &mut api).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("userfaultfd async write-protect is unavailable: {err}"),
+            )
+        })?;
         let mut reg = UffdioRegister {
             range: UffdioRange {
                 start: base as u64,
