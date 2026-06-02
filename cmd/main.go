@@ -85,8 +85,6 @@ func Main(args []string) error {
 			cmdDebug(),
 			cmdClone(),
 			cmdSummary(),
-			cmdSharedExtentSources(),
-			cmdGetMappingPlan(),
 			cmdCompact(),
 			cmdTier(),
 		},
