@@ -108,20 +108,16 @@ type uffdMemory struct {
 }
 
 type uffdSharedSession struct {
-	v       *vfs.VFS
-	ctx     vfs.LogContext
-	cache   *uffdSharedCache
-	memory  *uffdMemory
-	mapping []UFFDRegion
-	conn    smartmapConn
-	ctrlMu  sync.Mutex
-	uffdFd  int
-	connFd  int
-	exitR   int
-	wakeR   int
-	wakeW   int
-	done    <-chan struct{}
-	retries []uffdPagefault
+	v           *vfs.VFS
+	ctx         vfs.LogContext
+	cache       *uffdSharedCache
+	memory      *uffdMemory
+	conn        smartmapConn
+	ctrlMu      sync.Mutex
+	ctrlWaiting bool
+	connFd      int
+	exitR       int
+	done        <-chan struct{}
 }
 
 type uffdEvictionTarget struct {
@@ -217,25 +213,19 @@ func handleSmartmapSession(v *vfs.VFS, conn smartmapConn, done <-chan struct{}, 
 		conn.writeFatal(fmt.Errorf("smartmap session expected %q frame, got %q", smartmapFrameAttach, attach.Type))
 		return
 	}
-	if len(attachFDs) != 1 || attach.FD != smartmapFDUFFD {
+	if len(attachFDs) != 0 || attach.FD != "" {
 		closeUFFDSharedFDs(attachFDs)
-		conn.writeFatal(fmt.Errorf("smartmap attach expected exactly one uffd fd, got purpose %q count %d", attach.FD, len(attachFDs)))
+		conn.writeFatal(fmt.Errorf("smartmap attach expected no fds, got purpose %q count %d", attach.FD, len(attachFDs)))
 		return
 	}
-	mapping := []UFFDRegion{{
-		BaseHostVirtAddr: attach.BaseHostVirtAddr,
-		Size:             uintptr(attach.Size),
-		Offset:           0,
-		PageSize:         attach.PageSize,
-	}}
 	if attach.Size != memory.size {
 		closeUFFDSharedFDs(attachFDs)
 		conn.writeFatal(fmt.Errorf("smartmap attach size %d does not match mapped size %d", attach.Size, memory.size))
 		return
 	}
-	if err := validateUFFDSharedMappings(mapping); err != nil {
+	if attach.PageSize != uffdHugePageSize {
 		closeUFFDSharedFDs(attachFDs)
-		conn.writeFatal(err)
+		conn.writeFatal(fmt.Errorf("smartmap attach page_size must be %d, got %d", uffdHugePageSize, attach.PageSize))
 		return
 	}
 	connFd, err := unixConnFD(conn.conn)
@@ -245,8 +235,8 @@ func handleSmartmapSession(v *vfs.VFS, conn smartmapConn, done <-chan struct{}, 
 		return
 	}
 	s := &uffdSharedSession{
-		v: v, ctx: ctx, cache: cache, memory: memory, mapping: mapping,
-		conn: conn, uffdFd: attachFDs[0], connFd: connFd, done: done,
+		v: v, ctx: ctx, cache: cache, memory: memory,
+		conn: conn, connFd: connFd, done: done,
 	}
 	if err := cache.beginMemorySession(memory, s); err != nil {
 		closeUFFDSharedFDs(attachFDs)
@@ -264,27 +254,6 @@ func handleSmartmapSession(v *vfs.VFS, conn smartmapConn, done <-chan struct{}, 
 		logger.Warnf("smartmap session for %s ended with error: %s", memory.path, err)
 		conn.writeFatal(err)
 	}
-}
-
-func validateUFFDSharedMappings(mappings []UFFDRegion) error {
-	if len(mappings) == 0 {
-		return errors.New("no uffd shared mappings")
-	}
-	for i, r := range mappings {
-		if r.PageSize != uffdHugePageSize {
-			return fmt.Errorf("mapping %d page_size must be %d, got %d", i, uffdHugePageSize, r.PageSize)
-		}
-		if r.BaseHostVirtAddr == 0 || r.Size == 0 {
-			return fmt.Errorf("mapping %d has invalid address range", i)
-		}
-		if r.BaseHostVirtAddr%uffdHugePageSize != 0 || r.Size%uffdHugePageSize != 0 || r.Offset%uffdHugePageSize != 0 {
-			return fmt.Errorf("mapping %d is not 2 MiB aligned", i)
-		}
-		if r.endHostVirtAddr() < r.BaseHostVirtAddr {
-			return fmt.Errorf("mapping %d overflows address space", i)
-		}
-	}
-	return nil
 }
 
 func (c *uffdSharedCache) openMappedFile(v *vfs.VFS, ctx vfs.LogContext, reqPath string, size uint64) (*uffdMemory, error) {
@@ -633,24 +602,14 @@ func (c *uffdSharedCache) close() {
 }
 
 func (s *uffdSharedSession) serve() error {
-	defer syscall.Close(s.uffdFd)
-
 	exitPipe := [2]int{}
 	if err := syscall.Pipe2(exitPipe[:], syscall.O_NONBLOCK|syscall.O_CLOEXEC); err != nil {
-		return fmt.Errorf("create shared uffd exit pipe: %w", err)
+		return fmt.Errorf("create smartmap session exit pipe: %w", err)
 	}
 	defer syscall.Close(exitPipe[0])
 	defer syscall.Close(exitPipe[1])
 	s.exitR = exitPipe[0]
 	exitW := exitPipe[1]
-
-	wakePipe := [2]int{}
-	if err := syscall.Pipe2(wakePipe[:], syscall.O_NONBLOCK|syscall.O_CLOEXEC); err != nil {
-		return fmt.Errorf("create shared uffd wake pipe: %w", err)
-	}
-	defer syscall.Close(wakePipe[0])
-	defer syscall.Close(wakePipe[1])
-	s.wakeR, s.wakeW = wakePipe[0], wakePipe[1]
 
 	if s.done != nil {
 		sessionDone := make(chan struct{})
@@ -669,9 +628,7 @@ func (s *uffdSharedSession) serve() error {
 
 func (s *uffdSharedSession) poll() error {
 	pollFds := []unix.PollFd{
-		{Fd: int32(s.uffdFd), Events: unix.POLLIN},
 		{Fd: int32(s.exitR), Events: unix.POLLIN},
-		{Fd: int32(s.wakeR), Events: unix.POLLIN},
 		{Fd: int32(s.connFd), Events: unix.POLLIN},
 	}
 	for {
@@ -679,124 +636,76 @@ func (s *uffdSharedSession) poll() error {
 			if err == unix.EINTR || err == unix.EAGAIN {
 				continue
 			}
-			return fmt.Errorf("poll shared uffd: %w", err)
+			return fmt.Errorf("poll smartmap session: %w", err)
+		}
+		if hasPollEvent(pollFds[0].Revents, unix.POLLIN) {
+			return nil
+		}
+		if hasPollEvent(pollFds[1].Revents, unix.POLLHUP) {
+			return nil
+		}
+		if hasPollEvent(pollFds[1].Revents, unix.POLLERR|unix.POLLNVAL) {
+			return fmt.Errorf("smartmap request socket poll error: revents=%#x", pollFds[1].Revents)
 		}
 		if hasPollEvent(pollFds[1].Revents, unix.POLLIN) {
-			return nil
-		}
-		if hasPollEvent(pollFds[2].Revents, unix.POLLIN) {
-			drainFd(s.wakeR)
-		}
-		if hasPollEvent(pollFds[3].Revents, unix.POLLHUP) {
-			return nil
-		}
-		if hasPollEvent(pollFds[3].Revents, unix.POLLERR|unix.POLLNVAL) {
-			return fmt.Errorf("shared uffd request socket poll error: revents=%#x", pollFds[3].Revents)
-		}
-		if hasPollEvent(pollFds[3].Revents, unix.POLLIN) {
-			if err := s.handleClientFrame(); err != nil {
-				return err
-			}
-		}
-		if hasPollEvent(pollFds[0].Revents, unix.POLLHUP) {
-			return nil
-		}
-		if hasPollEvent(pollFds[0].Revents, unix.POLLERR|unix.POLLNVAL) {
-			return fmt.Errorf("shared uffd poll error: revents=%#x", pollFds[0].Revents)
-		}
-		var faults []uffdPagefault
-		if hasPollEvent(pollFds[0].Revents, unix.POLLIN) {
-			readFaults, err := readUFFDFaults(s.uffdFd)
-			if err != nil {
-				return err
-			}
-			faults = append(faults, readFaults...)
-		}
-		if len(s.retries) > 0 {
-			faults = append(s.retries, faults...)
-			s.retries = nil
-		}
-		for i := range faults {
-			if err := s.handleFault(&faults[i]); err != nil {
-				return err
+			if s.ctrlMu.TryLock() {
+				if s.ctrlWaiting {
+					s.ctrlMu.Unlock()
+				} else {
+					frame, fds, err := s.conn.readFrame()
+					s.ctrlMu.Unlock()
+					if err != nil {
+						return err
+					}
+					if err := s.handleClientFrame(frame, fds); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}
 }
 
-func (s *uffdSharedSession) handleFault(pf *uffdPagefault) error {
-	addr := uintptr(pf.address)
-	region, err := findUFFDRegion(s.mapping, addr)
-	if err != nil {
-		return err
-	}
-	pageAddr := addr & ^(uintptr(uffdHugePageSize) - 1)
-	fileOff := region.fileOffset(pageAddr)
+func (s *uffdSharedSession) resolveFault(kind string, fileOff uint64, enforceCapacity bool) ([]uffdControlRange, error) {
 	if fileOff%uffdHugePageSize != 0 {
-		return fmt.Errorf("shared fault file offset %d is not 2 MiB aligned", fileOff)
+		return nil, fmt.Errorf("shared fault file offset %d is not 2 MiB aligned", fileOff)
 	}
 	page := s.memory.pages[fileOff]
 	if page == nil {
-		return fmt.Errorf("fault file offset %d is outside shared memory layout", fileOff)
+		return nil, fmt.Errorf("fault file offset %d is outside shared memory layout", fileOff)
 	}
-	if pf.flags&uffdPagefaultFlagWP != 0 {
-		writeRange, _, err := s.prepareWriteFault(fileOff)
+	switch kind {
+	case smartmapFaultWP, smartmapFaultWrite:
+		writeRange, _, err := s.prepareWriteFault(fileOff, enforceCapacity)
 		if err != nil {
 			// TODO: terminate the affected VM or inject SIGBUS into the blocked mutator.
-			logger.Errorf("smartmap write fault CoW setup failed; mutator may remain blocked path=%s file_offset=%d fault_addr=%#x: %s", s.memory.path, fileOff, pf.address, err)
-			return err
+			logger.Errorf("smartmap write fault CoW setup failed; mutator may remain blocked path=%s file_offset=%d: %s", s.memory.path, fileOff, err)
+			return nil, err
 		}
-		ranges := []uffdControlRange{writeRange}
-		if err := s.requestWriteFault(ranges); err != nil {
-			return err
-		}
-		if err := uffdWriteProtect(s.uffdFd, pageAddr, uintptr(uffdHugePageSize), false); err != nil {
-			return err
-		}
-		return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
-	}
-	if pf.flags&uffdPagefaultFlagWrite != 0 {
-		writeRange, _, err := s.prepareWriteFault(fileOff)
-		if err != nil {
-			// TODO: terminate the affected VM or inject SIGBUS into the blocked mutator.
-			logger.Errorf("smartmap write fault CoW setup failed; mutator may remain blocked path=%s file_offset=%d fault_addr=%#x: %s", s.memory.path, fileOff, pf.address, err)
-			return err
-		}
-		ranges := []uffdControlRange{writeRange}
-		if err := s.requestWriteFault(ranges); err != nil {
-			return err
-		}
-		if err := s.continueWritableFault(pageAddr, page, pf); err != nil {
-			return err
-		}
-		return s.maybeStartProbeRound(page)
-	}
-	if pf.flags&uffdPagefaultFlagMinor != 0 {
+		return []uffdControlRange{writeRange}, nil
+	case smartmapFaultMinor:
 		s.cache.touchPage(page)
-		if err := s.continueCleanReadFault(pageAddr, pf); err != nil {
-			return err
+		return []uffdControlRange{{
+			FileOffset: fileOff,
+			Length:     uffdHugePageSize,
+			ShmOffset:  page.shmOff,
+		}}, s.maybeStartProbeRound(page)
+	case smartmapFaultRead:
+		err := s.populatePage(page, enforceCapacity)
+		if err != nil {
+			return nil, err
 		}
-		return s.maybeStartProbeRound(page)
+		return []uffdControlRange{{
+			FileOffset: fileOff,
+			Length:     uffdHugePageSize,
+			ShmOffset:  page.shmOff,
+		}}, s.maybeStartProbeRound(page)
+	default:
+		return nil, fmt.Errorf("unsupported smartmap fault kind %q", kind)
 	}
-	if err := s.populatePage(page); err != nil {
-		return err
-	}
-	if err := s.continueCleanReadFault(pageAddr, pf); err == nil {
-		return s.maybeStartProbeRound(page)
-	} else if !errors.Is(err, unix.EINVAL) {
-		return err
-	}
-	if err := s.copyFaultFromPage(pageAddr, page, pf); err != nil {
-		return err
-	}
-	return s.maybeStartProbeRound(page)
 }
 
-func (s *uffdSharedSession) handleClientFrame() error {
-	frame, fds, err := s.conn.readFrame()
-	if err != nil {
-		return err
-	}
+func (s *uffdSharedSession) handleClientFrame(frame smartmapFrame, fds []int) error {
 	if len(fds) != 0 {
 		closeUFFDSharedFDs(fds)
 		return fmt.Errorf("unexpected smartmap client frame fds: %d", len(fds))
@@ -808,9 +717,35 @@ func (s *uffdSharedSession) handleClientNotification(frame smartmapFrame) error 
 	switch frame.Type {
 	case smartmapFrameSynced:
 		return s.handleSynced(frame.Ranges)
+	case smartmapFrameFault:
+		return s.handleFaultRequest(frame, true)
 	default:
 		return fmt.Errorf("unexpected smartmap client frame type=%s", frame.Type)
 	}
+}
+
+func (s *uffdSharedSession) handleFaultRequest(frame smartmapFrame, enforceCapacity bool) error {
+	ok := true
+	resp := smartmapFrame{Type: smartmapFrameResolved, OK: &ok}
+	if len(frame.Ranges) != 1 {
+		ok = false
+		resp.Error = fmt.Sprintf("smartmap fault expected one range, got %d", len(frame.Ranges))
+		return s.writeControlFrame(resp)
+	}
+	r := frame.Ranges[0]
+	if r.Length != uffdHugePageSize {
+		ok = false
+		resp.Error = fmt.Sprintf("smartmap fault range length must be %d, got %d", uffdHugePageSize, r.Length)
+		return s.writeControlFrame(resp)
+	}
+	ranges, err := s.resolveFault(frame.FaultKind, r.FileOffset, enforceCapacity)
+	if err != nil {
+		ok = false
+		resp.Error = err.Error()
+		return s.writeControlFrame(resp)
+	}
+	resp.Ranges = ranges
+	return s.writeControlFrame(resp)
 }
 
 func (s *uffdSharedSession) handleSynced(ranges []uffdControlRange) error {
@@ -837,13 +772,13 @@ func (s *uffdSharedSession) handleSynced(ranges []uffdControlRange) error {
 	return nil
 }
 
-func (s *uffdSharedSession) prepareWriteFault(fileOff uint64) (uffdControlRange, bool, error) {
+func (s *uffdSharedSession) prepareWriteFault(fileOff uint64, enforceCapacity bool) (uffdControlRange, bool, error) {
 	page := s.memory.pages[fileOff]
 	if page == nil {
 		return uffdControlRange{}, false, fmt.Errorf("write fault file offset %d is outside shared memory layout", fileOff)
 	}
 	oldShmOff := page.shmOff
-	if err := s.populatePage(page); err != nil {
+	if err := s.populatePage(page, enforceCapacity); err != nil {
 		return uffdControlRange{}, false, err
 	}
 	shmOff, err := s.cache.makeWritablePage(s.memory, fileOff)
@@ -926,87 +861,7 @@ func (c *uffdSharedCache) nextPrivateKeyLocked(memory *uffdMemory, fileOff uint6
 	return fmt.Sprintf("private:%p:%d:%d", memory, fileOff, c.control)
 }
 
-func (s *uffdSharedSession) continueCleanReadFault(pageAddr uintptr, pf *uffdPagefault) error {
-	err := uffdContinueMode(
-		s.uffdFd,
-		pageAddr,
-		uintptr(uffdHugePageSize),
-		uint64(uffdioContinueModeDontWake|uffdioContinueModeWP),
-	)
-	if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ESRCH) {
-		return nil
-	}
-	if errors.Is(err, unix.EAGAIN) {
-		s.retries = append(s.retries, *pf)
-		s.signalWake()
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
-}
-
-func (s *uffdSharedSession) continueWritableFault(pageAddr uintptr, page *uffdSharedPage, pf *uffdPagefault) error {
-	err := uffdContinueMode(s.uffdFd, pageAddr, uintptr(uffdHugePageSize), uint64(uffdioContinueModeDontWake))
-	if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ESRCH) {
-		return nil
-	}
-	if errors.Is(err, unix.EAGAIN) {
-		s.retries = append(s.retries, *pf)
-		s.signalWake()
-		return nil
-	}
-	if errors.Is(err, unix.EINVAL) {
-		return s.copyFaultFromPageMode(pageAddr, page, pf, false)
-	}
-	if err != nil {
-		return err
-	}
-	return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
-}
-
-func (s *uffdSharedSession) copyFaultFromPage(pageAddr uintptr, page *uffdSharedPage, pf *uffdPagefault) error {
-	return s.copyFaultFromPageMode(pageAddr, page, pf, true)
-}
-
-func (s *uffdSharedSession) copyFaultFromPageMode(pageAddr uintptr, page *uffdSharedPage, pf *uffdPagefault, writeProtect bool) error {
-	buf := uffdPagePool.Get().([]byte)
-	if cap(buf) < uffdHugePageSize {
-		buf = make([]byte, uffdHugePageSize)
-	}
-	buf = buf[:uffdHugePageSize]
-	defer uffdPagePool.Put(buf)
-	if err := s.cache.copyPageAt(buf, page.shmOff); err != nil {
-		return err
-	}
-	mode := uint64(uffdioCopyModeDontWake)
-	if writeProtect {
-		mode |= uint64(uffdioCopyModeWP)
-	}
-	err := uffdCopyMode(s.uffdFd, pageAddr, uintptr(uffdHugePageSize), buf, mode)
-	if errors.Is(err, unix.EAGAIN) {
-		s.retries = append(s.retries, *pf)
-		s.signalWake()
-		return nil
-	}
-	if errors.Is(err, unix.EEXIST) {
-		if !writeProtect {
-			return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
-		}
-		return s.continueCleanReadFault(pageAddr, pf)
-	}
-	if errors.Is(err, unix.ESRCH) {
-		return nil
-	}
-	if err != nil {
-		_ = uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
-		return err
-	}
-	return uffdWake(s.uffdFd, pageAddr, uintptr(uffdHugePageSize))
-}
-
-func (s *uffdSharedSession) populatePage(page *uffdSharedPage) error {
+func (s *uffdSharedSession) populatePage(page *uffdSharedPage, enforceCapacity bool) error {
 	s.cache.mu.Lock()
 	for page.loading || page.evicting {
 		page.cond.Wait()
@@ -1022,9 +877,11 @@ func (s *uffdSharedSession) populatePage(page *uffdSharedPage) error {
 	page.loading = true
 	s.cache.mu.Unlock()
 
-	if err := s.ensureResidentCapacity(page); err != nil {
-		s.finishPageLoad(page, err)
-		return err
+	if enforceCapacity {
+		if err := s.ensureResidentCapacity(page); err != nil {
+			s.finishPageLoad(page, err)
+			return err
+		}
 	}
 
 	buf := uffdPagePool.Get().([]byte)
@@ -1738,14 +1595,13 @@ func (s *uffdSharedSession) requestProbe(ranges []uffdControlRange) ([]uffdContr
 	return ack.Released, err
 }
 
-func (s *uffdSharedSession) requestWriteFault(ranges []uffdControlRange) error {
-	_, err := s.requestControl(smartmapFrameWriteFault, ranges)
-	return err
-}
-
 func (s *uffdSharedSession) requestControl(messageType string, ranges []uffdControlRange) (smartmapFrame, error) {
 	s.ctrlMu.Lock()
-	defer s.ctrlMu.Unlock()
+	s.ctrlWaiting = true
+	defer func() {
+		s.ctrlWaiting = false
+		s.ctrlMu.Unlock()
+	}()
 
 	if err := s.conn.writeFrame(smartmapFrame{Type: messageType, Ranges: ranges}); err != nil {
 		return smartmapFrame{}, fmt.Errorf("send smartmap %s request: %w", messageType, err)
@@ -1765,6 +1621,15 @@ func (s *uffdSharedSession) requestControl(messageType string, ranges []uffdCont
 			}
 			continue
 		}
+		if ack.Type == smartmapFrameFault {
+			s.ctrlMu.Unlock()
+			err := s.handleFaultRequest(ack, false)
+			s.ctrlMu.Lock()
+			if err != nil {
+				return smartmapFrame{}, err
+			}
+			continue
+		}
 		if ack.Type != smartmapFrameAck {
 			return smartmapFrame{}, fmt.Errorf("unexpected smartmap %s ack type=%s", messageType, ack.Type)
 		}
@@ -1776,6 +1641,12 @@ func (s *uffdSharedSession) requestControl(messageType string, ranges []uffdCont
 		}
 		return ack, nil
 	}
+}
+
+func (s *uffdSharedSession) writeControlFrame(frame smartmapFrame) error {
+	s.ctrlMu.Lock()
+	defer s.ctrlMu.Unlock()
+	return s.conn.writeFrame(frame)
 }
 
 func (s *uffdSharedSession) readSharedPage(buf []byte, source uffdPageSource) error {
@@ -1813,8 +1684,4 @@ func (s *uffdSharedSession) readSharedPage(buf []byte, source uffdPageSource) er
 			source.inode, source.chunkIndex, source.offset, written, len(buf))
 	}
 	return nil
-}
-
-func (s *uffdSharedSession) signalWake() {
-	_, _ = syscall.Write(s.wakeW, []byte{1})
 }

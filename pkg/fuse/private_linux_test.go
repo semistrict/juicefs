@@ -886,7 +886,7 @@ func runFuseUFFDClientScript(script fuseUFFDClientScript) (result fuseUFFDClient
 	state.client = client
 	state.mapped = client.Mapped()
 	state.baseAddr = client.BaseAddr()
-	go client.ServeControls()
+	go func() { _ = client.ServeControls() }()
 	stopPeriodicFlush := state.startPeriodicFlush(time.Duration(script.FlushIntervalMillis) * time.Millisecond)
 	if err := state.runActions(script.Actions); err != nil {
 		_ = stopPeriodicFlush()

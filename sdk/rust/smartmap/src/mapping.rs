@@ -117,6 +117,23 @@ impl Mapping {
         self.len
     }
 
+    pub fn file_offset_for_addr(&self, addr: usize) -> Result<usize> {
+        let base = self.ptr as usize;
+        let Some(delta) = addr.checked_sub(base) else {
+            return Err(Error::Protocol(format!(
+                "Smartmap fault address {addr:#x} is below mapping base {base:#x}"
+            )));
+        };
+        let off = delta / HUGE_PAGE_SIZE as usize * HUGE_PAGE_SIZE as usize;
+        if off >= self.len {
+            return Err(Error::Protocol(format!(
+                "Smartmap fault address {addr:#x} is outside mapping length {}",
+                self.len
+            )));
+        }
+        Ok(off)
+    }
+
     pub unsafe fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }

@@ -11,10 +11,16 @@ pub const TYPE_ACK: &str = "ack";
 pub const TYPE_RELEASE: &str = "release";
 pub const TYPE_PROBE: &str = "probe";
 pub const TYPE_WRITE_FAULT: &str = "write_fault";
+pub const TYPE_FAULT: &str = "fault";
+pub const TYPE_FAULT_RESOLVED: &str = "fault_resolved";
 pub const TYPE_SYNCED: &str = "synced";
 
 pub const FD_MEMORY: &str = "memory";
-pub const FD_UFFD: &str = "uffd";
+
+pub const FAULT_READ: &str = "read";
+pub const FAULT_WRITE: &str = "write";
+pub const FAULT_WP: &str = "wp";
+pub const FAULT_MINOR: &str = "minor";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Extent {
@@ -47,6 +53,8 @@ pub struct Frame {
     pub extents: Vec<Extent>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub base_host_virt_addr: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fault_kind: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ranges: Vec<ControlRange>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -72,7 +80,6 @@ impl Frame {
             kind: TYPE_ATTACH.into(),
             size: size as u64,
             page_size: HUGE_PAGE_SIZE as usize,
-            fd: FD_UFFD.into(),
             base_host_virt_addr: base,
             ..Self::default()
         }
@@ -92,6 +99,19 @@ impl Frame {
         Self {
             kind: TYPE_SYNCED.into(),
             ranges,
+            ..Self::default()
+        }
+    }
+
+    pub fn fault(fault_kind: &'static str, file_offset: u64) -> Self {
+        Self {
+            kind: TYPE_FAULT.into(),
+            fault_kind: fault_kind.into(),
+            ranges: vec![ControlRange {
+                file_offset,
+                length: HUGE_PAGE_SIZE,
+                shm_offset: 0,
+            }],
             ..Self::default()
         }
     }

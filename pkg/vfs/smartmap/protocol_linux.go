@@ -31,10 +31,16 @@ const (
 	smartmapFrameRelease    = "release"
 	smartmapFrameProbe      = "probe"
 	smartmapFrameWriteFault = "write_fault"
+	smartmapFrameFault      = "fault"
+	smartmapFrameResolved   = "fault_resolved"
 	smartmapFrameSynced     = "synced"
 
 	smartmapFDMemory = "memory"
-	smartmapFDUFFD   = "uffd"
+
+	smartmapFaultRead  = "read"
+	smartmapFaultWrite = "write"
+	smartmapFaultWP    = "wp"
+	smartmapFaultMinor = "minor"
 )
 
 type uffdControlRange struct {
@@ -51,6 +57,7 @@ type smartmapFrame struct {
 	FD               string             `json:"fd,omitempty"`
 	Extents          []UFFDExtent       `json:"extents,omitempty"`
 	BaseHostVirtAddr uintptr            `json:"base_host_virt_addr,omitempty"`
+	FaultKind        string             `json:"fault_kind,omitempty"`
 	Ranges           []uffdControlRange `json:"ranges,omitempty"`
 	Released         []uffdControlRange `json:"released,omitempty"`
 	OK               *bool              `json:"ok,omitempty"`

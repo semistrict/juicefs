@@ -181,9 +181,9 @@ func (c *Client) Sync(writebackPath string, handler SyncHandler) error {
 	return nil
 }
 
-func (c *Client) ServeControls() {
+func (c *Client) ServeControls() error {
 	if c.handle == nil {
-		return
+		return nil
 	}
 	c.controlsStarted = true
 	defer close(c.controlsDone)
@@ -197,11 +197,10 @@ func (c *Client) ServeControls() {
 		var handled C.int
 		var err *C.char
 		if C.jfs_smartmap_handle_next_control(c.mapping, &callbacks, &handled, &err) != 0 {
-			C.jfs_smartmap_string_free(err)
-			return
+			return takeRustSmartmapError(err)
 		}
 		if handled == 0 {
-			return
+			return nil
 		}
 	}
 }

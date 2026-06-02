@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -90,7 +91,7 @@ impl Client {
         let mapping = Mapping::map_shared_extents(memfd.as_raw_fd(), mapped.size, &mapped.extents)?;
         let uffd = UserfaultFd::new_registered(mapping.as_ptr() as usize, mapping.len())?;
         let attach = protocol::Frame::attach(mapping.as_ptr() as usize, mapping.len());
-        uds::send_json_with_fds(&stream, &attach, &[uffd.as_raw_fd()])?;
+        uds::send_json_with_fds(&stream, &attach, &[])?;
         let (attached, fds) = uds::recv_json_with_fds::<protocol::Frame>(&stream)?;
         if !fds.is_empty() {
             return Err(Error::Protocol(format!(
@@ -215,6 +216,68 @@ impl SmartMapping {
     }
 
     pub fn handle_next_control<H: ControlHandler>(&self, handler: &mut H) -> Result<bool> {
+        let mut poll_fds = [
+            libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.uffd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as _, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) {
+                    continue;
+                }
+                return Err(err.into());
+            }
+            break;
+        }
+        if poll_fds[0].revents & libc::POLLHUP != 0 {
+            return Ok(false);
+        }
+        if poll_fds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!(
+                    "Smartmap socket poll error: revents={:#x}",
+                    poll_fds[0].revents
+                ),
+            )
+            .into());
+        }
+        if poll_fds[0].revents & libc::POLLIN != 0 {
+            return self.handle_next_server_frame(handler);
+        }
+        if poll_fds[1].revents & libc::POLLHUP != 0 {
+            return Ok(false);
+        }
+        if poll_fds[1].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!(
+                    "Smartmap UFFD poll error: revents={:#x}",
+                    poll_fds[1].revents
+                ),
+            )
+            .into());
+        }
+        if poll_fds[1].revents & libc::POLLIN != 0 {
+            for fault in self.uffd.read_faults()? {
+                self.handle_fault(handler, fault)?;
+            }
+            return Ok(true);
+        }
+        Ok(true)
+    }
+
+    fn handle_next_server_frame<H: ControlHandler>(&self, handler: &mut H) -> Result<bool> {
         let (msg, fds) = match uds::recv_json_with_fds::<protocol::Frame>(&self.stream) {
             Ok(msg) => msg,
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
@@ -233,6 +296,15 @@ impl SmartMapping {
             return Ok(false);
         }
 
+        self.handle_server_frame(handler, msg)?;
+        Ok(true)
+    }
+
+    fn handle_server_frame<H: ControlHandler>(
+        &self,
+        handler: &mut H,
+        msg: protocol::Frame,
+    ) -> Result<()> {
         let mut released = Vec::new();
         let result = match msg.kind.as_str() {
             protocol::TYPE_RELEASE => match self.mapping.release_clean_ranges(&msg.ranges) {
@@ -270,7 +342,173 @@ impl SmartMapping {
             Err(e) => (false, Some(e.to_string())),
         };
         self.send_frame(&protocol::Frame::ack(ok, err, released))?;
-        Ok(true)
+        Ok(())
+    }
+
+    fn handle_fault<H: ControlHandler>(
+        &self,
+        handler: &mut H,
+        fault: uffd::PageFault,
+    ) -> Result<()> {
+        let page_addr = fault.address as usize & !(HUGE_PAGE_SIZE as usize - 1);
+        let file_off = self.mapping.file_offset_for_addr(page_addr)?;
+        let kind = if fault.wp {
+            protocol::FAULT_WP
+        } else if fault.write {
+            protocol::FAULT_WRITE
+        } else if fault.minor {
+            protocol::FAULT_MINOR
+        } else {
+            protocol::FAULT_READ
+        };
+        let range = self.resolve_fault(handler, kind, file_off as u64)?;
+        match kind {
+            protocol::FAULT_WP => {
+                self.mapping.remap_shared_ranges(
+                    self.memfd.as_raw_fd(),
+                    &self.uffd,
+                    std::slice::from_ref(&range),
+                )?;
+                self.mapping
+                    .mark_dirty_ranges(std::slice::from_ref(&range))?;
+                self.uffd.wake(page_addr, HUGE_PAGE_SIZE as usize)?;
+            }
+            protocol::FAULT_WRITE => {
+                self.mapping.remap_shared_ranges(
+                    self.memfd.as_raw_fd(),
+                    &self.uffd,
+                    std::slice::from_ref(&range),
+                )?;
+                self.mapping
+                    .mark_dirty_ranges(std::slice::from_ref(&range))?;
+                self.continue_writable_or_copy(page_addr, &range)?;
+            }
+            protocol::FAULT_MINOR | protocol::FAULT_READ => {
+                self.mapping.remap_shared_ranges(
+                    self.memfd.as_raw_fd(),
+                    &self.uffd,
+                    std::slice::from_ref(&range),
+                )?;
+                self.continue_clean_or_copy(page_addr, &range)?;
+            }
+            other => {
+                return Err(Error::Protocol(format!(
+                    "unsupported Smartmap fault kind {other}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn continue_clean_or_copy(&self, page_addr: usize, range: &ControlRange) -> Result<()> {
+        for _ in 0..4 {
+            match self.uffd.continue_clean(page_addr, HUGE_PAGE_SIZE as usize) {
+                Ok(()) => return Ok(()),
+                Err(Error::Io(err))
+                    if matches!(err.raw_os_error(), Some(libc::EEXIST) | Some(libc::ESRCH)) =>
+                {
+                    return Ok(());
+                }
+                Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EAGAIN) => continue,
+                Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EINVAL) => {
+                    return self.copy_fault_from_memfd(page_addr, range, true);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.copy_fault_from_memfd(page_addr, range, true)
+    }
+
+    fn continue_writable_or_copy(&self, page_addr: usize, range: &ControlRange) -> Result<()> {
+        for _ in 0..4 {
+            match self
+                .uffd
+                .continue_writable(page_addr, HUGE_PAGE_SIZE as usize)
+            {
+                Ok(()) => return Ok(()),
+                Err(Error::Io(err))
+                    if matches!(err.raw_os_error(), Some(libc::EEXIST) | Some(libc::ESRCH)) =>
+                {
+                    return Ok(());
+                }
+                Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EAGAIN) => continue,
+                Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EINVAL) => {
+                    return self.copy_fault_from_memfd(page_addr, range, false);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.copy_fault_from_memfd(page_addr, range, false)
+    }
+
+    fn resolve_fault<H: ControlHandler>(
+        &self,
+        handler: &mut H,
+        kind: &'static str,
+        file_off: u64,
+    ) -> Result<ControlRange> {
+        self.send_frame(&protocol::Frame::fault(kind, file_off))?;
+        loop {
+            let (msg, fds) = uds::recv_json_with_fds::<protocol::Frame>(&self.stream)?;
+            if !fds.is_empty() {
+                return Err(Error::Protocol(format!(
+                    "fault response returned {} unexpected fds",
+                    fds.len()
+                )));
+            }
+            match msg.kind.as_str() {
+                protocol::TYPE_FAULT_RESOLVED => {
+                    if msg.ok != Some(true) {
+                        return Err(Error::Protocol(if msg.error.is_empty() {
+                            "Smartmap fault resolution failed".into()
+                        } else {
+                            msg.error
+                        }));
+                    }
+                    if msg.ranges.len() != 1 {
+                        return Err(Error::Protocol(format!(
+                            "Smartmap fault resolution returned {} ranges, want 1",
+                            msg.ranges.len()
+                        )));
+                    }
+                    return Ok(msg.ranges[0].clone());
+                }
+                protocol::TYPE_FATAL => return Err(Error::Protocol(msg.error)),
+                protocol::TYPE_RELEASE | protocol::TYPE_PROBE | protocol::TYPE_WRITE_FAULT => {
+                    self.handle_server_frame(handler, msg)?;
+                }
+                other => {
+                    return Err(Error::Protocol(format!(
+                        "unexpected Smartmap frame while resolving fault: {other}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn copy_fault_from_memfd(
+        &self,
+        page_addr: usize,
+        range: &ControlRange,
+        write_protect: bool,
+    ) -> Result<()> {
+        let mut page = vec![0_u8; HUGE_PAGE_SIZE as usize];
+        self.memfd.read_exact_at(&mut page, range.shm_offset)?;
+        for _ in 0..4 {
+            match self.uffd.copy_page(page_addr, &mut page, write_protect) {
+                Ok(()) => return Ok(()),
+                Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EAGAIN) => continue,
+                Err(Error::Io(err)) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+                Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EEXIST) => {
+                    if write_protect {
+                        return self.continue_clean_or_copy(page_addr, range);
+                    }
+                    return self.uffd.wake(page_addr, HUGE_PAGE_SIZE as usize);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.uffd.copy_page(page_addr, &mut page, write_protect)
     }
 
     pub fn run_control_loop<H: ControlHandler>(&self, handler: &mut H) -> Result<()> {

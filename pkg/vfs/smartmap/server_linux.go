@@ -19,27 +19,6 @@
 
 package smartmap
 
-/*
-#include <linux/userfaultfd.h>
-#include <sys/syscall.h>
-#include <sys/ioctl.h>
-
-#ifndef UFFDIO_COPY_MODE_WP
-#define UFFDIO_COPY_MODE_WP ((__u64)1 << 1)
-#endif
-
-#ifndef UFFDIO_CONTINUE_MODE_WP
-#define UFFDIO_CONTINUE_MODE_WP ((__u64)1 << 1)
-#endif
-
-struct jfs_uffd_pagefault {
-	__u64 flags;
-	__u64 address;
-	__u32 ptid;
-};
-*/
-import "C"
-
 import (
 	"bytes"
 	"encoding/json"
@@ -47,10 +26,8 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"runtime"
 	"sync"
 	"syscall"
-	"unsafe"
 
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -63,101 +40,14 @@ var logger = utils.GetLogger("juicefs")
 const (
 	uffdSocketPayloadSize = 64 << 10
 	uffdHugePageSize      = 2 << 20
-
-	nrUserfaultfd = C.__NR_userfaultfd
-	uffdAPI       = C.UFFD_API
-
-	uffdEventPagefault = C.UFFD_EVENT_PAGEFAULT
-
-	uffdFeatureMissingHugetlbfs = C.UFFD_FEATURE_MISSING_HUGETLBFS
-	uffdFeatureMinorHugetlbfs   = C.UFFD_FEATURE_MINOR_HUGETLBFS
-	uffdFeaturePagefaultFlagWP  = C.UFFD_FEATURE_PAGEFAULT_FLAG_WP
-	uffdFeatureWPHugetlbfsShmem = C.UFFD_FEATURE_WP_HUGETLBFS_SHMEM
-
-	uffdPagefaultFlagWrite = C.UFFD_PAGEFAULT_FLAG_WRITE
-	uffdPagefaultFlagMinor = C.UFFD_PAGEFAULT_FLAG_MINOR
-	uffdPagefaultFlagWP    = C.UFFD_PAGEFAULT_FLAG_WP
-
-	uffdioAPIIoctl             = C.UFFDIO_API
-	uffdioContinueIoctl        = C.UFFDIO_CONTINUE
-	uffdioCopyIoctl            = C.UFFDIO_COPY
-	uffdioRegisterIoctl        = C.UFFDIO_REGISTER
-	uffdioWakeIoctl            = C.UFFDIO_WAKE
-	uffdioWriteProtectIoctl    = C.UFFDIO_WRITEPROTECT
-	uffdioRegisterModeMissing  = C.UFFDIO_REGISTER_MODE_MISSING
-	uffdioRegisterModeMinor    = C.UFFDIO_REGISTER_MODE_MINOR
-	uffdioRegisterModeWP       = C.UFFDIO_REGISTER_MODE_WP
-	uffdioCopyModeDontWake     = C.UFFDIO_COPY_MODE_DONTWAKE
-	uffdioCopyModeWP           = C.UFFDIO_COPY_MODE_WP
-	uffdioContinueModeDontWake = C.UFFDIO_CONTINUE_MODE_DONTWAKE
-	uffdioContinueModeWP       = C.UFFDIO_CONTINUE_MODE_WP
-	uffdioWriteProtectModeWP   = C.UFFDIO_WRITEPROTECT_MODE_WP
 )
 
-var uffdFdSize = 4
-
-type uffdMsg = C.struct_uffd_msg
-type uffdPagefault = C.struct_jfs_uffd_pagefault
-type uffdioAPI = C.struct_uffdio_api
-type uffdioContinue = C.struct_uffdio_continue
-type uffdioCopy = C.struct_uffdio_copy
-type uffdioRange = C.struct_uffdio_range
-type uffdioRegister = C.struct_uffdio_register
-type uffdioWriteProtect = C.struct_uffdio_writeprotect
-
-func newUFFDIOAPI(api, features uint64) uffdioAPI {
-	return uffdioAPI{
-		api:      C.ulonglong(api),
-		features: C.ulonglong(features),
-	}
-}
-
-func newUFFDIORange(start, length uintptr) uffdioRange {
-	return uffdioRange{
-		start: C.ulonglong(start),
-		len:   C.ulonglong(length),
-	}
-}
-
-func newUFFDIORegister(start, length uintptr, mode uint64) uffdioRegister {
-	return uffdioRegister{
-		_range: newUFFDIORange(start, length),
-		mode:   C.ulonglong(mode),
-	}
-}
-
-type UFFDRegion struct {
-	BaseHostVirtAddr uintptr
-	Size             uintptr
-	Offset           uint64
-	PageSize         uintptr
-}
+var smartmapFDSize = 4
 
 type UFFDExtent struct {
 	FileOffset uint64 `json:"file_offset"`
 	Length     uint64 `json:"length"`
 	ShmOffset  uint64 `json:"shm_offset"`
-}
-
-func (r UFFDRegion) endHostVirtAddr() uintptr {
-	return r.BaseHostVirtAddr + r.Size
-}
-
-func (r UFFDRegion) contains(addr uintptr) bool {
-	return addr >= r.BaseHostVirtAddr && addr < r.endHostVirtAddr()
-}
-
-func (r UFFDRegion) fileOffset(addr uintptr) uint64 {
-	return r.Offset + uint64(addr-r.BaseHostVirtAddr)
-}
-
-func findUFFDRegion(regions []UFFDRegion, addr uintptr) (*UFFDRegion, error) {
-	for i := range regions {
-		if regions[i].contains(addr) {
-			return &regions[i], nil
-		}
-	}
-	return nil, fmt.Errorf("fault address %d is outside smartmap mappings", addr)
 }
 
 // Start serves Smartmap UFFD memory requests for a mounted VFS instance on socketPath.
@@ -317,7 +207,7 @@ type smartmapConn struct {
 
 func (c smartmapConn) readFrame() (smartmapFrame, []int, error) {
 	payload := make([]byte, uffdSocketPayloadSize)
-	oob := make([]byte, syscall.CmsgSpace(uffdFdSize))
+	oob := make([]byte, syscall.CmsgSpace(smartmapFDSize))
 	n, oobn, flags, _, err := c.conn.ReadMsgUnix(payload, oob)
 	if err != nil {
 		return smartmapFrame{}, nil, fmt.Errorf("read smartmap socket message: %w", err)
@@ -373,7 +263,7 @@ func validateSmartmapFrameFDs(frame smartmapFrame, fds []int) error {
 		if len(fds) != 0 {
 			return fmt.Errorf("smartmap frame %s expected no fds, got %d", frame.Type, len(fds))
 		}
-	case smartmapFDMemory, smartmapFDUFFD:
+	case smartmapFDMemory:
 		if len(fds) != 1 {
 			return fmt.Errorf("smartmap frame %s expected exactly one %s fd, got %d", frame.Type, frame.FD, len(fds))
 		}
@@ -397,7 +287,7 @@ func (c smartmapConn) writeFrame(frame smartmapFrame) error {
 
 func (c smartmapConn) writeFrameWithFD(frame smartmapFrame, purpose string, fd int) error {
 	switch purpose {
-	case smartmapFDMemory, smartmapFDUFFD:
+	case smartmapFDMemory:
 	default:
 		return fmt.Errorf("unsupported smartmap fd purpose %q", purpose)
 	}
@@ -448,124 +338,6 @@ func unixConnFD(conn *net.UnixConn) (int, error) {
 	return connFd, nil
 }
 
-func readUFFDFaults(fd int) ([]uffdPagefault, error) {
-	msgSize := int(unsafe.Sizeof(uffdMsg{}))
-	buf := make([]byte, msgSize*64)
-	var faults []uffdPagefault
-	for {
-		n, err := syscall.Read(fd, buf)
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		if errors.Is(err, syscall.EAGAIN) || n == 0 {
-			return faults, nil
-		}
-		if err != nil {
-			return nil, fmt.Errorf("read uffd: %w", err)
-		}
-		if n%msgSize != 0 {
-			return nil, fmt.Errorf("short uffd message batch: got %d, want multiple of %d", n, msgSize)
-		}
-		for off := 0; off < n; off += msgSize {
-			msg := (*uffdMsg)(unsafe.Pointer(&buf[off]))
-			if msg.event != uffdEventPagefault {
-				return nil, fmt.Errorf("unsupported uffd event: %d", msg.event)
-			}
-			arg := msg.arg
-			faults = append(faults, *(*uffdPagefault)(unsafe.Pointer(&arg[0])))
-		}
-	}
-}
-
-func uffdCopyMode(fd int, addr, pageSize uintptr, data []byte, mode uint64) error {
-	if len(data) == 0 {
-		return errors.New("cannot uffd copy empty page")
-	}
-	var pinner runtime.Pinner
-	pinner.Pin(&data[0])
-	defer pinner.Unpin()
-
-	cpy := uffdioCopy{
-		dst:  C.ulonglong(addr & ^(pageSize - 1)),
-		src:  C.ulonglong(uintptr(unsafe.Pointer(&data[0]))),
-		len:  C.ulonglong(pageSize),
-		mode: C.ulonglong(mode),
-		copy: 0,
-	}
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uffdioCopyIoctl, uintptr(unsafe.Pointer(&cpy))); errno != 0 {
-		return errno
-	}
-	return classifyUFFDCopyResult(int64(cpy.copy), int64(pageSize))
-}
-
-func uffdContinue(fd int, addr, pageSize uintptr) error {
-	return uffdContinueMode(fd, addr, pageSize, 0)
-}
-
-func uffdContinueMode(fd int, addr, pageSize uintptr, mode uint64) error {
-	cont := uffdioContinue{
-		_range: newUFFDIORange(addr & ^(pageSize-1), pageSize),
-		mode:   C.ulonglong(mode),
-		mapped: 0,
-	}
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uffdioContinueIoctl, uintptr(unsafe.Pointer(&cont))); errno != 0 {
-		return errno
-	}
-	return classifyUFFDContinueResult(int64(cont.mapped), int64(pageSize))
-}
-
-func uffdWake(fd int, addr, pageSize uintptr) error {
-	rng := newUFFDIORange(addr & ^(pageSize-1), pageSize)
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uffdioWakeIoctl, uintptr(unsafe.Pointer(&rng))); errno != 0 {
-		return errno
-	}
-	return nil
-}
-
-func uffdWriteProtect(fd int, addr, pageSize uintptr, protect bool) error {
-	mode := uint64(0)
-	if protect {
-		mode = uint64(uffdioWriteProtectModeWP)
-	}
-	wp := uffdioWriteProtect{
-		_range: newUFFDIORange(addr & ^(pageSize-1), pageSize),
-		mode:   C.ulonglong(mode),
-	}
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uffdioWriteProtectIoctl, uintptr(unsafe.Pointer(&wp))); errno != 0 {
-		return errno
-	}
-	return nil
-}
-
-func classifyUFFDCopyResult(copied, pageSize int64) error {
-	if copied < 0 {
-		return syscall.Errno(-copied)
-	}
-	if copied != pageSize {
-		return syscall.EAGAIN
-	}
-	return nil
-}
-
-func classifyUFFDContinueResult(mapped, pageSize int64) error {
-	if mapped < 0 {
-		return syscall.Errno(-mapped)
-	}
-	if mapped != pageSize {
-		return syscall.EAGAIN
-	}
-	return nil
-}
-
 func hasPollEvent(revents int16, event int16) bool {
 	return revents&event != 0
-}
-
-func drainFd(fd int) {
-	var buf [64]byte
-	for {
-		if _, err := syscall.Read(fd, buf[:]); err != nil {
-			return
-		}
-	}
 }

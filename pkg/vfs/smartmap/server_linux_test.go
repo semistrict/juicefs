@@ -94,53 +94,6 @@ func createTestVFS(applyMetaConfOption func(metaConfig *meta.Config), metaURI st
 	return vfs.NewVFS(conf, m, store, registerer, registry), blob
 }
 
-func TestUFFDMappingAddressToFileOffset(t *testing.T) {
-	mappings := []UFFDRegion{
-		{BaseHostVirtAddr: 0x200000, Size: 2 * uffdHugePageSize, Offset: 2 * uffdHugePageSize, PageSize: uffdHugePageSize},
-		{BaseHostVirtAddr: 0x800000, Size: uffdHugePageSize, Offset: 32 * uffdHugePageSize, PageSize: uffdHugePageSize},
-	}
-	require.NoError(t, validateUFFDSharedMappings(mappings))
-
-	r, err := findUFFDRegion(mappings, 0x200123)
-	require.NoError(t, err)
-	require.Equal(t, uint64(2*uffdHugePageSize+0x123), r.fileOffset(0x200123))
-
-	r, err = findUFFDRegion(mappings, 0x800100)
-	require.NoError(t, err)
-	require.Equal(t, uint64(32*uffdHugePageSize+0x100), r.fileOffset(0x800100))
-
-	_, err = findUFFDRegion(mappings, 0x600000)
-	require.Error(t, err)
-}
-
-func TestUFFDSharedMappingValidation(t *testing.T) {
-	for name, mappings := range map[string][]UFFDRegion{
-		"empty":         nil,
-		"zero base":     {{Size: uffdHugePageSize, PageSize: uffdHugePageSize}},
-		"zero size":     {{BaseHostVirtAddr: uffdHugePageSize, PageSize: uffdHugePageSize}},
-		"bad page size": {{BaseHostVirtAddr: uffdHugePageSize, Size: uffdHugePageSize, PageSize: 4096}},
-		"unaligned":     {{BaseHostVirtAddr: uffdHugePageSize + 1, Size: uffdHugePageSize, PageSize: uffdHugePageSize}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			require.Error(t, validateUFFDSharedMappings(mappings))
-		})
-	}
-}
-
-func TestClassifyUFFDCopyResult(t *testing.T) {
-	require.NoError(t, classifyUFFDCopyResult(4096, 4096))
-	require.ErrorIs(t, classifyUFFDCopyResult(1024, 4096), syscall.EAGAIN)
-	require.ErrorIs(t, classifyUFFDCopyResult(-int64(syscall.EEXIST), 4096), syscall.EEXIST)
-	require.ErrorIs(t, classifyUFFDCopyResult(-int64(syscall.ESRCH), 4096), syscall.ESRCH)
-}
-
-func TestClassifyUFFDContinueResult(t *testing.T) {
-	require.NoError(t, classifyUFFDContinueResult(uffdHugePageSize, uffdHugePageSize))
-	require.ErrorIs(t, classifyUFFDContinueResult(1024, uffdHugePageSize), syscall.EAGAIN)
-	require.ErrorIs(t, classifyUFFDContinueResult(-int64(syscall.EEXIST), uffdHugePageSize), syscall.EEXIST)
-	require.ErrorIs(t, classifyUFFDContinueResult(-int64(syscall.ESRCH), uffdHugePageSize), syscall.ESRCH)
-}
-
 func TestAppendUFFDExtentCoalescesContiguousMappings(t *testing.T) {
 	extents := appendUFFDExtent(nil, UFFDExtent{FileOffset: 0, Length: uffdHugePageSize, ShmOffset: 0})
 	extents = appendUFFDExtent(extents, UFFDExtent{FileOffset: uffdHugePageSize, Length: uffdHugePageSize, ShmOffset: uffdHugePageSize})
@@ -191,7 +144,7 @@ func TestSmartmapFrameRejectsFDMismatch(t *testing.T) {
 
 	frame := smartmapFrame{
 		Type:             smartmapFrameAttach,
-		FD:               smartmapFDUFFD,
+		FD:               "uffd",
 		BaseHostVirtAddr: uffdHugePageSize,
 		Size:             uffdHugePageSize,
 		PageSize:         uffdHugePageSize,
@@ -203,7 +156,7 @@ func TestSmartmapFrameRejectsFDMismatch(t *testing.T) {
 
 	_, fds, err := smartmapConn{conn: server}.readFrame()
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "expected exactly one uffd fd")
+	require.Contains(t, err.Error(), "unsupported fd purpose")
 	require.Empty(t, fds)
 }
 
@@ -261,9 +214,9 @@ func TestReadSmartmapFrameRejectsTruncatedControlMessage(t *testing.T) {
 	_, _, err = client.WriteMsgUnix(payload, rights, nil)
 	require.NoError(t, err)
 
-	oldFdSize := uffdFdSize
-	t.Cleanup(func() { uffdFdSize = oldFdSize })
-	uffdFdSize = 0
+	oldFdSize := smartmapFDSize
+	t.Cleanup(func() { smartmapFDSize = oldFdSize })
+	smartmapFDSize = 0
 
 	_, fds, err := smartmapConn{conn: server}.readFrame()
 	require.Error(t, err)
@@ -1087,11 +1040,11 @@ func TestUFFDSharedSocketCloseReleasesActiveSession(t *testing.T) {
 	require.NoError(t, err)
 	defer stop()
 
-	activeClient, activeErr := rustclient.Open(sock, "/base-memory", memorySize, 0, nil)
+	activeOpen, activeErr := openSharedMemoryFile(t, sock, "/base-memory", memorySize)
 	skipUnavailableHugeTLB(t, activeErr)
 	require.NoError(t, activeErr)
-	require.Equal(t, patternedUFFDByte(0x33, 0), readMappedByte(t, activeClient.Mapped(), 0))
-	activeClient.Close()
+	require.Equal(t, patternedUFFDByte(0x33, 0), readMappedByte(t, activeOpen.client.Mapped(), 0))
+	activeOpen.Close()
 
 	reopened, err := openSharedMemoryFile(t, sock, "/base-memory", memorySize)
 	skipUnavailableHugeTLB(t, err)
@@ -1297,15 +1250,15 @@ func BenchmarkUFFDSharedFirstFault2MiB(b *testing.B) {
 			}
 			defer stop()
 
-			client, err := rustclient.Open(sock, "/base-memory", memorySize, 0, nil)
+			opened, err := openSharedMemoryFile(b, sock, "/base-memory", memorySize)
 			skipUnavailableHugeTLB(b, err)
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer client.Close()
+			defer opened.Close()
 
 			b.StartTimer()
-			if got := readMappedByte(b, client.Mapped(), 17); got != deterministicUFFDByte(17) {
+			if got := readMappedByte(b, opened.client.Mapped(), 17); got != deterministicUFFDByte(17) {
 				b.Fatalf("got byte %d", got)
 			}
 			b.StopTimer()
@@ -1496,7 +1449,10 @@ func runSharedUFFDClientScript(script uffdClientScript) uffdClientResult {
 		return uffdClientResult{Error: err.Error()}
 	}
 	defer client.Close()
-	go client.ServeControls()
+	controlErr := make(chan error, 1)
+	go func() {
+		controlErr <- client.ServeControls()
+	}()
 
 	state := uffdClientActionState{
 		evictions:  handler.evictions,
@@ -1504,8 +1460,20 @@ func runSharedUFFDClientScript(script uffdClientScript) uffdClientResult {
 		baseAddr:   client.BaseAddr(),
 		mappedName: "shared memory range",
 	}
-	if err := runUFFDClientActions(client.Mapped(), script.Actions, state); err != nil {
-		return uffdClientResult{Error: err.Error()}
+	actionErr := make(chan error, 1)
+	go func() {
+		actionErr <- runUFFDClientActions(client.Mapped(), script.Actions, state)
+	}()
+	select {
+	case err := <-actionErr:
+		if err != nil {
+			return uffdClientResult{Error: err.Error()}
+		}
+	case err := <-controlErr:
+		if err != nil {
+			return uffdClientResult{Error: err.Error()}
+		}
+		return uffdClientResult{Error: "smartmap control loop ended before client actions completed"}
 	}
 	return uffdClientResult{OK: true}
 }
@@ -1761,7 +1729,7 @@ func openSharedMemoryFile(t testing.TB, sock, filePath string, size uint64) (sha
 	if err != nil {
 		return sharedMemoryOpen{}, err
 	}
-	go client.ServeControls()
+	go func() { _ = client.ServeControls() }()
 	return sharedMemoryOpen{
 		client:  client,
 		fd:      client.SharedFD(),
