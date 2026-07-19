@@ -173,6 +173,9 @@ func (s *sliceReader) run() {
 
 	var slices []meta.Slice
 	err := f.r.m.Read(meta.Background(), inode, indx, &slices)
+	if err == 0 && f.r.ordered != nil {
+		slices = f.r.ordered.overlay(inode, indx, slices)
+	}
 	f.Lock()
 	length := f.length
 	if s.state != BUSY || f.shouldStop() {
@@ -704,6 +707,7 @@ type dataReader struct {
 	readAheadTotal uint64
 	maxRequests    int
 	maxRetries     uint32
+	ordered        *orderedCoordinator
 }
 
 func NewDataReader(conf *Config, m meta.Meta, store chunk.ChunkStore) DataReader {

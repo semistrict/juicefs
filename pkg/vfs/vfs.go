@@ -616,7 +616,12 @@ func (v *VFS) Truncate(ctx Context, ino Ino, size int64, fh uint64, attr *Attr) 
 		}
 		defer func(h *handle) { h.Wunlock() }(h)
 	}
-	_ = v.writer.Flush(ctx, ino)
+	if err = v.writer.Flush(ctx, ino); err != 0 {
+		return
+	}
+	if err = v.writer.Drain(ctx, ino); err != 0 {
+		return
+	}
 	if fh == 0 {
 		err = v.Meta.Truncate(ctx, ino, 0, uint64(size), attr, false)
 	} else {
@@ -681,7 +686,14 @@ func (v *VFS) Release(ctx Context, ino Ino, fh uint64) {
 				_ = v.Meta.Setlk(ctx, ino, powner, false, F_UNLCK, 0, 0x7FFFFFFFFFFFFFFF, 0)
 			}
 		}
-		_ = v.Meta.Close(ctx, ino)
+		if v.Conf.Chunk.OrderedWriteback {
+			go func() {
+				_ = v.writer.Drain(meta.Background(), ino)
+				_ = v.Meta.Close(meta.Background(), ino)
+			}()
+		} else {
+			_ = v.Meta.Close(ctx, ino)
+		}
 		go v.releaseFileHandle(ino, fh) // after writes it waits for data sync, so do it after everything
 	}
 }
@@ -896,6 +908,10 @@ func (v *VFS) Fallocate(ctx Context, ino Ino, mode uint8, off, size int64, fh ui
 	if err != 0 {
 		return
 	}
+	err = v.writer.Drain(ctx, ino)
+	if err != 0 {
+		return
+	}
 	var length uint64
 	err = v.Meta.Fallocate(ctx, ino, mode, uint64(off), uint64(size), &length)
 	if err == 0 {
@@ -974,7 +990,15 @@ func (v *VFS) CopyFileRange(ctx Context, nodeIn Ino, fhIn, offIn uint64, nodeOut
 	if err != 0 {
 		return
 	}
+	err = v.writer.Drain(ctx, nodeIn)
+	if err != 0 {
+		return
+	}
 	err = v.writer.Flush(ctx, nodeOut)
+	if err != 0 {
+		return
+	}
+	err = v.writer.Drain(ctx, nodeOut)
 	if err != 0 {
 		return
 	}

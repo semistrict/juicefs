@@ -49,6 +49,7 @@ import (
 
 var (
 	stagingDir          = "rawstaging"
+	orderedStagingDir   = filepath.Join("orderedstaging", "blocks")
 	cacheDir            = "raw"
 	maxIODur            = time.Second * 30
 	stagingBlocks       atomic.Int64
@@ -75,24 +76,26 @@ type cacheStore struct {
 	id         string
 	totalPages int64
 	sync.Mutex
-	dir           string
-	mode          os.FileMode
-	maxStageWrite int
-	capacity      int64
-	maxItems      int64
-	freeRatio     float32
-	hashPrefix    bool
-	scanInterval  time.Duration
-	cacheExpire   time.Duration
-	pending       chan pendingFile
-	pages         map[string]*Page
-	m             *cacheManagerMetrics
+	dir            string
+	mode           os.FileMode
+	maxStageWrite  int
+	capacity       int64
+	maxItems       int64
+	freeRatio      float32
+	hashPrefix     bool
+	ordered        bool
+	orderedInitErr error
+	scanInterval   time.Duration
+	cacheExpire    time.Duration
+	pending        chan pendingFile
+	pages          map[string]*Page
+	m              *cacheManagerMetrics
 
 	used      int64
 	keys      KeyIndex
 	scanned   bool
-	stageFull bool
-	rawFull   bool
+	stageFull atomic.Bool
+	rawFull   atomic.Bool
 	checksum  string // checksum level
 	uploader  func(key, path string, force bool) bool
 
@@ -130,6 +133,7 @@ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64
 		freeRatio:           config.FreeSpace,
 		checksum:            config.CacheChecksum,
 		hashPrefix:          config.HashPrefix,
+		ordered:             config.OrderedWriteback,
 		scanInterval:        config.CacheScanInterval,
 		cacheExpire:         config.CacheExpire,
 		keys:                keyIndex,
@@ -147,6 +151,15 @@ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64
 	}
 
 	c.createDir(c.dir)
+	if c.ordered {
+		orderedDir := filepath.Join(c.dir, orderedStagingDir)
+		c.createDir(orderedDir)
+		for _, dir := range []string{filepath.Dir(orderedDir), filepath.Clean(c.dir), filepath.Dir(filepath.Clean(c.dir))} {
+			if c.orderedInitErr == nil {
+				c.orderedInitErr = syncCacheDirectory(dir)
+			}
+		}
+	}
 	usage := c.curFreeRatio()
 	if usage.br < c.freeRatio || usage.fr < c.freeRatio {
 		logger.Warnf("not enough space (%d%%) or inodes (%d%%) for caching in %s: free ratio should be >= %d%%", int(usage.br*100), int(usage.fr*100), c.dir, int(c.freeRatio*100))
@@ -353,17 +366,17 @@ func (cache *cacheStore) isFull(usage DiskFreeRatio, stage bool) bool {
 func (cache *cacheStore) checkFreeSpace() {
 	for cache.available() {
 		usage := cache.curFreeRatio()
-		cache.stageFull = cache.isFull(usage, true)
-		cache.rawFull = cache.isFull(usage, false)
-		if cache.rawFull && cache.keys.name() != EvictionNone {
+		cache.stageFull.Store(cache.isFull(usage, true))
+		cache.rawFull.Store(cache.isFull(usage, false))
+		if cache.rawFull.Load() && cache.keys.name() != EvictionNone {
 			logger.Tracef("Cleanup cache when check free space (%s): free ratio (%d%%), space usage (%d%%), inodes usage (%d%%)", cache.dir, int(cache.freeRatio*100), int(usage.br*100), int(usage.fr*100))
 			cache.Lock()
 			cache.cleanupFull()
 			cache.Unlock()
 			usage = cache.curFreeRatio()
-			cache.rawFull = cache.isFull(usage, false)
+			cache.rawFull.Store(cache.isFull(usage, false))
 		}
-		if cache.rawFull {
+		if cache.rawFull.Load() {
 			cache.uploadStaging()
 		}
 		time.Sleep(time.Second)
@@ -430,7 +443,7 @@ func (cache *cacheStore) refreshCacheKeys() {
 
 func (cache *cacheStore) removeStage(key string) error {
 	var err error
-	if err = cache.removeFile(cache.stagePath(key)); err == nil {
+	if err = cache.removeFile(cache.existingStagePath(key)); err == nil {
 		cache.m.stageBlocks.Sub(1)
 		cache.m.stageBlockBytes.Sub(float64(parseObjOrigSize(key)))
 	}
@@ -445,7 +458,7 @@ func (cache *cacheStore) cache(key string, p *Page, force, dropCache bool) {
 	if !cache.enabled() {
 		return
 	}
-	if cache.rawFull && cache.keys.name() == EvictionNone {
+	if cache.rawFull.Load() && cache.keys.name() == EvictionNone {
 		logger.Debugf("Caching directory is full (%s), drop %s (%d bytes)", cache.dir, key, len(p.Data))
 		cache.m.cacheDrops.Add(1)
 		return
@@ -590,9 +603,14 @@ func (cache *cacheStore) createDir(dir string) {
 			if filepath.Dir(dir) != dir {
 				cache.createDir(filepath.Dir(dir))
 			}
-			_ = os.Mkdir(dir, mode)
+			if err = os.Mkdir(dir, mode); err != nil && !os.IsExist(err) {
+				return err
+			}
 			// umask may remove some permissions
-			return os.Chmod(dir, mode)
+			if err = os.Chmod(dir, mode); err != nil {
+				return err
+			}
+			return nil
 		} else if strings.HasPrefix(dir, cache.dir) && err == nil && st.Mode().Perm() != mode.Perm() { // check permission only
 			changeMode(dir, st, mode)
 		}
@@ -730,7 +748,42 @@ func (cache *cacheStore) cachePath(key string) string {
 }
 
 func (cache *cacheStore) stagePath(key string) string {
+	if cache.ordered {
+		return filepath.Join(cache.dir, orderedStagingDir, strings.ReplaceAll(key, "/", "_"))
+	}
 	return filepath.Join(cache.dir, stagingDir, key)
+}
+
+func (cache *cacheStore) existingStagePath(key string) string {
+	path := cache.stagePath(key)
+	if !cache.ordered {
+		return path
+	}
+	if _, err := os.Stat(path); err == nil || !os.IsNotExist(err) {
+		return path
+	}
+	return filepath.Join(cache.dir, stagingDir, key)
+}
+
+func (cache *cacheStore) syncStage(key string) error {
+	if cache.orderedInitErr != nil {
+		return cache.orderedInitErr
+	}
+	path := cache.existingStagePath(key)
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func syncCacheDirectory(path string) error {
+	d, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // flush cached block into disk
@@ -782,7 +835,7 @@ func (cache *cacheStore) add(key string, size int32, atime uint32) {
 
 func (cache *cacheStore) stage(key string, data []byte, tierID uint8) (string, error) {
 	stagingPath := cache.stagePath(key)
-	if cache.stageFull {
+	if cache.stageFull.Load() {
 		return stagingPath, errStageFull
 	}
 	if cache.maxStageWrite != 0 && stagingBlocks.Load() > int64(cache.maxStageWrite) {
@@ -919,7 +972,7 @@ func (cache *cacheStore) uploadStaging() {
 		if cnt > 1 {
 			cache.Unlock()
 			key := cache.getPathFromKey(lastK)
-			if !cache.uploader(key, cache.stagePath(key), true) {
+			if !cache.uploader(key, cache.existingStagePath(key), true) {
 				logger.Warnf("Upload list is too full")
 				cache.Lock()
 				return
@@ -939,7 +992,7 @@ func (cache *cacheStore) uploadStaging() {
 	if cnt > 0 {
 		cache.Unlock()
 		key := cache.getPathFromKey(lastK)
-		if cache.uploader(key, cache.stagePath(key), true) {
+		if cache.uploader(key, cache.existingStagePath(key), true) {
 			logger.Debugf("upload %s, age: %d", key, uint32(time.Now().Unix())-lastValue.atime)
 		}
 		cache.Lock()
@@ -1128,10 +1181,52 @@ type CacheManager interface {
 	uploaded(key string, size int)
 	stage(key string, data []byte, tierID uint8) (string, error)
 	removeStage(key string) error
+	stagingPath(key string) string
+	syncStage(key string) error
+	cleanupOrderedStaging(keep map[string]struct{}) error
 	stats() (int64, int64)
 	usedMemory() int64
 	isEmpty() bool
 	getMetrics() *cacheManagerMetrics
+}
+
+func (cache *cacheStore) cleanupOrderedStaging(keep map[string]struct{}) error {
+	dir := filepath.Join(cache.dir, orderedStagingDir)
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if _, ok := keep[entry.Name()]; ok {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *cacheManager) cleanupOrderedStaging(keep map[string]struct{}) error {
+	flattened := make(map[string]struct{}, len(keep))
+	for key := range keep {
+		flattened[strings.ReplaceAll(key, "/", "_")] = struct{}{}
+	}
+	for _, store := range m.stores {
+		if store != nil {
+			if err := store.cleanupOrderedStaging(flattened); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func newCacheManager(config *Config, reg prometheus.Registerer, uploader func(key, path string, force bool) bool) CacheManager {
@@ -1341,6 +1436,22 @@ func (m *cacheManager) uploaded(key string, size int) {
 	if store != nil {
 		store.uploaded(key, size)
 	}
+}
+
+func (m *cacheManager) stagingPath(key string) string {
+	store := m.getStore(key)
+	if store == nil {
+		return ""
+	}
+	return store.existingStagePath(key)
+}
+
+func (m *cacheManager) syncStage(key string) error {
+	store := m.getStore(key)
+	if store == nil {
+		return errors.New("no available cache dir")
+	}
+	return store.syncStage(key)
 }
 
 /* --- Checksum --- */

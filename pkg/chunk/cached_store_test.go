@@ -43,6 +43,21 @@ func forgetSlice(store ChunkStore, sliceId uint64, size int) error {
 	return w.Finish(size)
 }
 
+func TestOrderedWritebackDisablesDelayedUpload(t *testing.T) {
+	conf := Config{
+		CacheDir:         t.TempDir(),
+		CacheSize:        1 << 20,
+		BlockSize:        1 << 20,
+		BufferSize:       64 << 20,
+		OrderedWriteback: true,
+		UploadDelay:      time.Minute,
+		UploadHours:      "1,2",
+	}
+	conf.SelfCheck("test")
+	require.Zero(t, conf.UploadDelay)
+	require.Empty(t, conf.UploadHours)
+}
+
 func testStore(t *testing.T, store ChunkStore) {
 	writer := store.NewWriter(1, 0)
 	data := []byte("hello world")

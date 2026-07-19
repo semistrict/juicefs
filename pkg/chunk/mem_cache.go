@@ -209,6 +209,9 @@ func (c *memcache) cleanupExpire() {
 func (c *memcache) stage(key string, data []byte, tierID uint8) (string, error) {
 	return "", errors.New("not supported")
 }
-func (c *memcache) uploaded(key string, size int)    {}
-func (c *memcache) isEmpty() bool                    { return false }
-func (c *memcache) getMetrics() *cacheManagerMetrics { return c.metrics }
+func (c *memcache) stagingPath(key string) string                   { return "" }
+func (c *memcache) syncStage(key string) error                      { return errors.New("not supported") }
+func (c *memcache) cleanupOrderedStaging(map[string]struct{}) error { return nil }
+func (c *memcache) uploaded(key string, size int)                   {}
+func (c *memcache) isEmpty() bool                                   { return false }
+func (c *memcache) getMetrics() *cacheManagerMetrics                { return c.metrics }
