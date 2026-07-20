@@ -1203,22 +1203,18 @@ func (store *cachedStore) SyncStaging(id uint64, length int) error {
 	return nil
 }
 
-func (store *cachedStore) UploadStaging(id uint64, length int) error {
+func (store *cachedStore) StagingBlocks(id uint64, length int) int {
+	r := sliceForRead(id, length, store)
+	return len(r.keys())
+}
+
+func (store *cachedStore) UploadStagingBlock(id uint64, length, block int) error {
 	r := sliceForRead(id, length, store)
 	keys := r.keys()
-	errs := make(chan error, len(keys))
-	for _, key := range keys {
-		go func(key string) {
-			errs <- store.uploadOrderedStaging(key)
-		}(key)
+	if block < 0 || block >= len(keys) {
+		return fmt.Errorf("invalid staging block %d for slice %d with %d blocks", block, id, len(keys))
 	}
-	var firstErr error
-	for range keys {
-		if err := <-errs; err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	return store.uploadOrderedStaging(keys[block])
 }
 
 func (store *cachedStore) uploadOrderedStaging(key string) error {

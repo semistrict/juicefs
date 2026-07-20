@@ -17,6 +17,7 @@
 package vfs
 
 import (
+	"container/heap"
 	"context"
 	"fmt"
 	"io"
@@ -96,9 +97,13 @@ func (s *measuredChunkStore) SyncStaging(id uint64, length int) error {
 	return err
 }
 
-func (s *measuredChunkStore) UploadStaging(id uint64, length int) error {
+func (s *measuredChunkStore) StagingBlocks(id uint64, length int) int {
+	return s.ordered.StagingBlocks(id, length)
+}
+
+func (s *measuredChunkStore) UploadStagingBlock(id uint64, length, block int) error {
 	start := time.Now()
-	err := s.ordered.UploadStaging(id, length)
+	err := s.ordered.UploadStagingBlock(id, length, block)
 	s.metrics.uploadNanos.Add(uint64(time.Since(start)))
 	s.metrics.uploadCalls.Add(1)
 	return err
@@ -130,7 +135,8 @@ type recordingOrderedStore struct {
 }
 
 func (s *recordingOrderedStore) SyncStaging(uint64, int) error { return nil }
-func (s *recordingOrderedStore) UploadStaging(id uint64, _ int) error {
+func (s *recordingOrderedStore) StagingBlocks(uint64, int) int { return 1 }
+func (s *recordingOrderedStore) UploadStagingBlock(id uint64, _, _ int) error {
 	s.uploaded <- id
 	return nil
 }
@@ -147,6 +153,34 @@ type recordingDataReader struct{}
 func (recordingDataReader) Open(Ino, uint64) FileReader    { return nil }
 func (recordingDataReader) Truncate(Ino, uint64)           {}
 func (recordingDataReader) Invalidate(Ino, uint64, uint64) {}
+
+func TestOrderedUploadQueuePrioritizesEarlierFsync(t *testing.T) {
+	earlier := &orderedCheckpoint{Global: 7}
+	later := &orderedCheckpoint{Global: 8}
+	queue := orderedUploadQueue{
+		{checkpoint: later, slice: 0, block: 0},
+		{checkpoint: earlier, slice: 1, block: 0},
+		{checkpoint: earlier, slice: 0, block: 1},
+		{checkpoint: earlier, slice: 0, block: 0},
+	}
+	heap.Init(&queue)
+
+	for _, expected := range []struct {
+		checkpoint *orderedCheckpoint
+		slice      int
+		block      int
+	}{
+		{earlier, 0, 0},
+		{earlier, 0, 1},
+		{earlier, 1, 0},
+		{later, 0, 0},
+	} {
+		job := heap.Pop(&queue).(*orderedUpload)
+		require.Same(t, expected.checkpoint, job.checkpoint)
+		require.Equal(t, expected.slice, job.slice)
+		require.Equal(t, expected.block, job.block)
+	}
+}
 
 type keyedPutStore struct {
 	object.ObjectStorage
@@ -286,9 +320,12 @@ func newOrderedTestVFSMeasured(tb testing.TB, mode string, blob object.ObjectSto
 func TestOrderedWritebackFsyncAndOrdering(t *testing.T) {
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)
-	gate := make(chan struct{})
-	started := make(chan string, 2)
-	blob := &delayedPutStore{ObjectStorage: mem, gate: gate, started: started}
+	blob := &keyedPutStore{
+		ObjectStorage: mem,
+		started:       make(chan string, 2),
+		completed:     make(chan string, 2),
+		gates:         make(map[string]chan struct{}),
+	}
 	v, m := newOrderedTestVFS(t, "ordered-writeback", blob, "")
 	ctx := NewLogContext(meta.NewContext(1, 0, []uint32{0}))
 	entry, fh, st := v.Create(ctx, rootID, "file", 0644, 0, syscall.O_RDWR)
@@ -304,8 +341,9 @@ func TestOrderedWritebackFsyncAndOrdering(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("fsync waited for object upload")
 	}
+	var firstKey string
 	select {
-	case <-started:
+	case firstKey = <-blob.started:
 	case <-time.After(2 * time.Second):
 		t.Fatal("first checkpoint upload did not start")
 	}
@@ -322,27 +360,33 @@ func TestOrderedWritebackFsyncAndOrdering(t *testing.T) {
 	second := []byte("second checkpoint")
 	require.Zero(t, v.Write(ctx, entry.Inode, second, 0, fh))
 	require.Zero(t, v.Fsync(ctx, entry.Inode, 0, fh))
+	var secondKey string
 	select {
-	case key := <-started:
-		t.Fatalf("later checkpoint uploaded before the first completed: %s", key)
-	case <-time.After(100 * time.Millisecond):
+	case secondKey = <-blob.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("later checkpoint did not use an available global upload slot")
 	}
 
-	gate <- struct{}{}
+	blob.allow(secondKey)
 	select {
-	case <-started:
+	case completed := <-blob.completed:
+		require.Equal(t, secondKey, completed)
 	case <-time.After(2 * time.Second):
-		t.Fatal("second checkpoint did not start after the first completed")
+		t.Fatal("later checkpoint upload did not complete")
 	}
 	slices = nil
 	require.Zero(t, m.Read(meta.Background(), entry.Inode, 0, &slices))
-	require.NotEmpty(t, slices, "first checkpoint was not committed before the second upload")
+	require.Empty(t, slices, "later checkpoint became visible before the earlier upload completed")
 
-	gate <- struct{}{}
+	blob.allow(firstKey)
 	require.Zero(t, v.writer.Drain(ctx, entry.Inode))
 	slices = nil
 	require.Zero(t, m.Read(meta.Background(), entry.Inode, 0, &slices))
 	require.NotEmpty(t, slices)
+	buf = make([]byte, len(second))
+	n, st = v.Read(ctx, entry.Inode, buf, 0, fh)
+	require.Zero(t, st)
+	require.Equal(t, second, buf[:n])
 }
 
 func TestOrderedWritebackRecoversCheckpoint(t *testing.T) {
@@ -372,15 +416,14 @@ func TestOrderedWritebackRecoversCheckpoint(t *testing.T) {
 
 	store := &recordingOrderedStore{uploaded: make(chan uint64, 1)}
 	recovered := &orderedCoordinator{
-		m:       m,
-		store:   store,
-		reader:  recordingDataReader{},
-		root:    root,
-		queues:  make(map[Ino][]*orderedCheckpoint),
-		next:    make(map[Ino]uint64),
-		workers: make(map[Ino]bool),
-		changed: make(chan struct{}),
-		held:    make(map[Ino]bool),
+		m:              m,
+		store:          store,
+		reader:         recordingDataReader{},
+		root:           root,
+		pendingByInode: make(map[Ino][]*orderedCheckpoint),
+		next:           make(map[Ino]uint64),
+		changed:        make(chan struct{}),
+		held:           make(map[Ino]bool),
 	}
 	require.NoError(t, recovered.load())
 	require.Zero(t, recovered.drain(meta.Background(), entry.Inode))
@@ -419,15 +462,14 @@ func TestOrderedWritebackRecoversCommittedCheckpointWithoutRewritingMetadata(t *
 
 	metrics := &writeModeMetrics{}
 	recovered := &orderedCoordinator{
-		m:       &measuredMeta{Meta: m, metrics: metrics},
-		store:   &recordingOrderedStore{uploaded: make(chan uint64, 1)},
-		reader:  recordingDataReader{},
-		root:    root,
-		queues:  make(map[Ino][]*orderedCheckpoint),
-		next:    make(map[Ino]uint64),
-		workers: make(map[Ino]bool),
-		changed: make(chan struct{}),
-		held:    make(map[Ino]bool),
+		m:              &measuredMeta{Meta: m, metrics: metrics},
+		store:          &recordingOrderedStore{uploaded: make(chan uint64, 1)},
+		reader:         recordingDataReader{},
+		root:           root,
+		pendingByInode: make(map[Ino][]*orderedCheckpoint),
+		next:           make(map[Ino]uint64),
+		changed:        make(chan struct{}),
+		held:           make(map[Ino]bool),
 	}
 	require.NoError(t, recovered.load())
 	require.Zero(t, recovered.drain(meta.Background(), entry.Inode))
@@ -474,6 +516,47 @@ func TestOrderedWritebackPreservesCrossFileFsyncOrder(t *testing.T) {
 	}
 }
 
+func TestOrderedWritebackCommitsReadyMetadataWithoutWaitingForLaterUploads(t *testing.T) {
+	mem, err := object.CreateStorage("mem", "", "", "", "")
+	require.NoError(t, err)
+	blob := &keyedPutStore{
+		ObjectStorage: mem,
+		started:       make(chan string, 2),
+		completed:     make(chan string, 2),
+		gates:         make(map[string]chan struct{}),
+	}
+	v, m := newOrderedTestVFS(t, "ordered-writeback", blob, "")
+	ordered := v.writer.(*dataWriter).ordered
+	ordered.Lock()
+	ordered.maxUpload = 1
+	ordered.Unlock()
+	ctx := NewLogContext(meta.NewContext(1, 0, []uint32{0}))
+	a, afh, st := v.Create(ctx, rootID, "a", 0644, 0, syscall.O_WRONLY)
+	require.Zero(t, st)
+	b, bfh, st := v.Create(ctx, rootID, "b", 0644, 0, syscall.O_WRONLY)
+	require.Zero(t, st)
+
+	require.Zero(t, v.Write(ctx, a.Inode, []byte("a"), 0, afh))
+	require.Zero(t, v.Fsync(ctx, a.Inode, 0, afh))
+	keyA := <-blob.started
+	require.Zero(t, v.Write(ctx, b.Inode, []byte("b"), 0, bfh))
+	require.Zero(t, v.Fsync(ctx, b.Inode, 0, bfh))
+
+	blob.allow(keyA)
+	require.Equal(t, keyA, <-blob.completed)
+	keyB := <-blob.started
+	require.Eventually(t, func() bool {
+		var slices []meta.Slice
+		return m.Read(meta.Background(), a.Inode, 0, &slices) == 0 && len(slices) > 0
+	}, time.Second, time.Millisecond, "ready metadata was not committed while a later upload remained pending")
+
+	var slices []meta.Slice
+	require.Zero(t, m.Read(meta.Background(), b.Inode, 0, &slices))
+	require.Empty(t, slices)
+	blob.allow(keyB)
+	require.NoError(t, v.writer.FlushAll())
+}
+
 func TestOrderedWritebackRejectsMissingGlobalCheckpoint(t *testing.T) {
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)
@@ -493,15 +576,14 @@ func TestOrderedWritebackRejectsMissingGlobalCheckpoint(t *testing.T) {
 	}
 	require.NoError(t, (&orderedCoordinator{root: root}).saveLocked(checkpoint))
 	recovered := &orderedCoordinator{
-		m:       m,
-		store:   &recordingOrderedStore{uploaded: make(chan uint64, 1)},
-		reader:  recordingDataReader{},
-		root:    root,
-		queues:  make(map[Ino][]*orderedCheckpoint),
-		next:    make(map[Ino]uint64),
-		workers: make(map[Ino]bool),
-		changed: make(chan struct{}),
-		held:    make(map[Ino]bool),
+		m:              m,
+		store:          &recordingOrderedStore{uploaded: make(chan uint64, 1)},
+		reader:         recordingDataReader{},
+		root:           root,
+		pendingByInode: make(map[Ino][]*orderedCheckpoint),
+		next:           make(map[Ino]uint64),
+		changed:        make(chan struct{}),
+		held:           make(map[Ino]bool),
 	}
 	err = recovered.load()
 	require.ErrorContains(t, err, "missing global ordered checkpoint 0 before 1")
@@ -552,7 +634,7 @@ func TestOrderedWritebackJournalPreventsMixedModeCacheUse(t *testing.T) {
 	require.ErrorContains(t, err, "already owned")
 }
 
-func TestOrderedWritebackWorkerRetiresAfterDrain(t *testing.T) {
+func TestOrderedWritebackDrainClearsPendingInode(t *testing.T) {
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)
 	v, _ := newOrderedTestVFS(t, "ordered-writeback", mem, "")
@@ -567,7 +649,7 @@ func TestOrderedWritebackWorkerRetiresAfterDrain(t *testing.T) {
 	require.Eventually(t, func() bool {
 		ordered.RLock()
 		defer ordered.RUnlock()
-		return !ordered.workers[entry.Inode]
+		return len(ordered.pendingByInode[entry.Inode]) == 0
 	}, time.Second, time.Millisecond)
 }
 
@@ -601,6 +683,14 @@ func TestOrderedWritebackRemovesOrphanedStagingBlocks(t *testing.T) {
 }
 
 func BenchmarkFsyncWriteModes(b *testing.B) {
+	benchmarkFsyncWriteModes(b, 64)
+}
+
+func BenchmarkSingleFileFsyncWriteModes(b *testing.B) {
+	benchmarkFsyncWriteModes(b, 1)
+}
+
+func benchmarkFsyncWriteModes(b *testing.B, fileCount int) {
 	delay := 50 * time.Millisecond
 	if value := os.Getenv("JFS_BENCH_S3_PUT_LATENCY"); value != "" {
 		parsed, err := time.ParseDuration(value)
@@ -609,11 +699,8 @@ func BenchmarkFsyncWriteModes(b *testing.B) {
 		}
 		delay = parsed
 	}
-	const (
-		fileCount = 64
-		writeSize = 64 << 10
-	)
-	const batchBytes = fileCount * writeSize
+	const writeSize = 64 << 10
+	batchBytes := fileCount * writeSize
 	data := make([]byte, writeSize)
 	cacheRoot := b.TempDir()
 
@@ -636,7 +723,7 @@ func BenchmarkFsyncWriteModes(b *testing.B) {
 			}
 
 			operations := b.N * fileCount
-			b.SetBytes(batchBytes)
+			b.SetBytes(int64(batchBytes))
 			b.ResetTimer()
 			metrics.foregroundStart = time.Now()
 			for range b.N {

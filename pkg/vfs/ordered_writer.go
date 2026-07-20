@@ -17,6 +17,7 @@
 package vfs
 
 import (
+	"container/heap"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +63,44 @@ type orderedCheckpoint struct {
 	Slices    []orderedSlice `json:"slices"`
 	path      string
 	recovered bool
+	remaining int
+	uploaded  bool
+}
+
+type orderedUpload struct {
+	checkpoint *orderedCheckpoint
+	slice      int
+	block      int
+}
+
+type orderedUploadQueue []*orderedUpload
+
+func (q orderedUploadQueue) Len() int { return len(q) }
+
+func (q orderedUploadQueue) Less(i, j int) bool {
+	left, right := q[i], q[j]
+	if left.checkpoint.Global != right.checkpoint.Global {
+		return left.checkpoint.Global < right.checkpoint.Global
+	}
+	if left.slice != right.slice {
+		return left.slice < right.slice
+	}
+	return left.block < right.block
+}
+
+func (q orderedUploadQueue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+
+func (q *orderedUploadQueue) Push(value interface{}) {
+	*q = append(*q, value.(*orderedUpload))
+}
+
+func (q *orderedUploadQueue) Pop() interface{} {
+	old := *q
+	last := len(old) - 1
+	value := old[last]
+	old[last] = nil
+	*q = old[:last]
+	return value
 }
 
 type orderedCoordinator struct {
@@ -70,13 +109,16 @@ type orderedCoordinator struct {
 	store           chunk.OrderedStore
 	reader          DataReader
 	root            string
-	maxSync         int
-	queues          map[Ino][]*orderedCheckpoint
+	maxUpload       int
+	pendingByInode  map[Ino][]*orderedCheckpoint
 	next            map[Ino]uint64
 	global          []*orderedCheckpoint
 	nextGlobal      uint64
 	committedGlobal uint64
-	workers         map[Ino]bool
+	uploads         orderedUploadQueue
+	activeUploads   int
+	uploadCond      *sync.Cond
+	started         bool
 	changed         chan struct{}
 	held            map[Ino]bool
 	completed       []*orderedCheckpoint
@@ -127,18 +169,17 @@ func newOrderedCoordinator(conf *Config, m meta.Meta, store chunk.ChunkStore, re
 		return nil, nil, err
 	}
 	o := &orderedCoordinator{
-		m:         m,
-		store:     staging,
-		reader:    reader,
-		root:      root,
-		maxSync:   conf.Chunk.MaxUpload,
-		queues:    make(map[Ino][]*orderedCheckpoint),
-		next:      make(map[Ino]uint64),
-		workers:   make(map[Ino]bool),
-		changed:   make(chan struct{}),
-		held:      make(map[Ino]bool),
-		floorWake: make(chan struct{}, 1),
-		owner:     owner,
+		m:              m,
+		store:          staging,
+		reader:         reader,
+		root:           root,
+		maxUpload:      conf.Chunk.MaxUpload,
+		pendingByInode: make(map[Ino][]*orderedCheckpoint),
+		next:           make(map[Ino]uint64),
+		changed:        make(chan struct{}),
+		held:           make(map[Ino]bool),
+		floorWake:      make(chan struct{}, 1),
+		owner:          owner,
 	}
 	if err := syncDirectory(filepath.Dir(filepath.Dir(o.root))); err != nil {
 		_ = owner.Close()
@@ -183,6 +224,15 @@ func hasOrderedCheckpoints(root string) (bool, error) {
 }
 
 func (o *orderedCoordinator) load() error {
+	if o.pendingByInode == nil {
+		o.pendingByInode = make(map[Ino][]*orderedCheckpoint)
+	}
+	if o.next == nil {
+		o.next = make(map[Ino]uint64)
+	}
+	if o.held == nil {
+		o.held = make(map[Ino]bool)
+	}
 	if err := o.loadGlobalFloor(); err != nil {
 		return err
 	}
@@ -212,7 +262,7 @@ func (o *orderedCoordinator) load() error {
 			stale = append(stale, &cp)
 			return nil
 		}
-		o.queues[cp.Inode] = append(o.queues[cp.Inode], &cp)
+		o.pendingByInode[cp.Inode] = append(o.pendingByInode[cp.Inode], &cp)
 		o.global = append(o.global, &cp)
 		if cp.Sequence >= o.next[cp.Inode] {
 			o.next[cp.Inode] = cp.Sequence + 1
@@ -254,9 +304,9 @@ func (o *orderedCoordinator) load() error {
 	if expected > o.nextGlobal {
 		o.nextGlobal = expected
 	}
-	for inode := range o.queues {
-		sort.Slice(o.queues[inode], func(i, j int) bool {
-			return o.queues[inode][i].Sequence < o.queues[inode][j].Sequence
+	for inode := range o.pendingByInode {
+		sort.Slice(o.pendingByInode[inode], func(i, j int) bool {
+			return o.pendingByInode[inode][i].Sequence < o.pendingByInode[inode][j].Sequence
 		})
 		inodes = append(inodes, inode)
 	}
@@ -268,7 +318,10 @@ func (o *orderedCoordinator) load() error {
 		} else {
 			logger.Errorf("hold inode %d for ordered checkpoint recovery: %s", inode, st)
 		}
-		o.startWorkerLocked(inode)
+	}
+	o.startLocked()
+	for _, cp := range o.global {
+		o.enqueueCheckpointLocked(cp)
 	}
 	o.Unlock()
 	return nil
@@ -322,7 +375,7 @@ func (o *orderedCoordinator) checkpoint(inode Ino, slices []orderedSlice) error 
 		return nil
 	}
 	sort.Slice(slices, func(i, j int) bool { return slices[i].Order < slices[j].Order })
-	limit := o.maxSync
+	limit := o.maxUpload
 	if limit <= 0 || limit > len(slices) {
 		limit = len(slices)
 	}
@@ -365,9 +418,10 @@ func (o *orderedCoordinator) checkpoint(inode Ino, slices []orderedSlice) error 
 		o.Unlock()
 		return err
 	}
-	o.queues[inode] = append(o.queues[inode], cp)
+	o.pendingByInode[inode] = append(o.pendingByInode[inode], cp)
 	o.global = append(o.global, cp)
-	o.startWorkerLocked(inode)
+	o.enqueueCheckpointLocked(cp)
+	o.notifyLocked()
 	o.Unlock()
 	return nil
 }
@@ -429,62 +483,96 @@ func syncDirectory(path string) error {
 	return d.Sync()
 }
 
-func (o *orderedCoordinator) startWorkerLocked(inode Ino) {
-	if o.workers[inode] {
+func (o *orderedCoordinator) startLocked() {
+	if o.started {
 		return
 	}
-	o.workers[inode] = true
-	go o.run(inode)
+	if o.maxUpload <= 0 {
+		o.maxUpload = 1
+	}
+	if o.changed == nil {
+		o.changed = make(chan struct{})
+	}
+	o.uploadCond = sync.NewCond(&o.RWMutex)
+	heap.Init(&o.uploads)
+	o.started = true
+	go o.runScheduler()
+	go o.runCommitter()
 }
 
-func (o *orderedCoordinator) run(inode Ino) {
+func (o *orderedCoordinator) enqueueCheckpointLocked(cp *orderedCheckpoint) {
+	cp.remaining = 0
+	cp.uploaded = false
+	for sliceIndex, s := range cp.Slices {
+		blocks := o.store.StagingBlocks(s.ID, int(s.Size))
+		if blocks <= 0 {
+			blocks = 1
+		}
+		for block := range blocks {
+			heap.Push(&o.uploads, &orderedUpload{checkpoint: cp, slice: sliceIndex, block: block})
+			cp.remaining++
+		}
+	}
+	cp.uploaded = cp.remaining == 0
+	o.uploadCond.Broadcast()
+}
+
+func (o *orderedCoordinator) runScheduler() {
 	for {
-		o.RLock()
-		queue := o.queues[inode]
-		var cp *orderedCheckpoint
-		if len(queue) > 0 {
-			cp = queue[0]
+		o.Lock()
+		for len(o.uploads) == 0 || o.activeUploads >= o.maxUpload {
+			o.uploadCond.Wait()
 		}
-		o.RUnlock()
-		if cp == nil {
+		for len(o.uploads) > 0 && o.activeUploads < o.maxUpload {
+			job := heap.Pop(&o.uploads).(*orderedUpload)
+			o.activeUploads++
+			go o.upload(job)
+		}
+		o.Unlock()
+	}
+}
+
+func (o *orderedCoordinator) upload(job *orderedUpload) {
+	s := job.checkpoint.Slices[job.slice]
+	err := o.store.UploadStagingBlock(s.ID, int(s.Size), job.block)
+	o.Lock()
+	o.activeUploads--
+	if err != nil {
+		logger.Errorf("upload ordered checkpoint %d slice %d block %d: %s", job.checkpoint.Global, s.ID, job.block, err)
+		time.AfterFunc(time.Second, func() {
 			o.Lock()
-			if len(o.queues[inode]) == 0 {
-				delete(o.queues, inode)
-				delete(o.workers, inode)
-				o.Unlock()
-				return
-			}
+			heap.Push(&o.uploads, job)
+			o.uploadCond.Broadcast()
 			o.Unlock()
-			continue
+		})
+	} else {
+		job.checkpoint.remaining--
+		if job.checkpoint.remaining == 0 {
+			job.checkpoint.uploaded = true
+			o.notifyLocked()
 		}
-		if err := o.process(cp); err != nil {
-			logger.Errorf("ordered checkpoint %d for inode %d: %s", cp.Sequence, inode, err)
+	}
+	o.uploadCond.Broadcast()
+	o.Unlock()
+}
+
+func (o *orderedCoordinator) runCommitter() {
+	for {
+		o.Lock()
+		for len(o.global) == 0 || !o.global[0].uploaded {
+			o.uploadCond.Wait()
+		}
+		cp := o.global[0]
+		o.Unlock()
+
+		if err := o.commit(cp); err != nil {
+			logger.Errorf("commit ordered checkpoint %d for inode %d: %s", cp.Global, cp.Inode, err)
 			time.Sleep(time.Second)
-			continue
 		}
 	}
 }
 
-func (o *orderedCoordinator) process(cp *orderedCheckpoint) error {
-	errs := make(chan error, len(cp.Slices))
-	for _, s := range cp.Slices {
-		go func(s orderedSlice) {
-			errs <- o.store.UploadStaging(s.ID, int(s.Size))
-		}(s)
-	}
-	var firstErr error
-	for range cp.Slices {
-		if err := <-errs; err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if firstErr != nil {
-		return firstErr
-	}
-	if err := o.waitForCommitTurn(cp); err != nil {
-		return err
-	}
-
+func (o *orderedCoordinator) commit(cp *orderedCheckpoint) error {
 	for cp.Committed < len(cp.Slices) {
 		s := cp.Slices[cp.Committed]
 		committed := false
@@ -510,7 +598,7 @@ func (o *orderedCoordinator) process(cp *orderedCheckpoint) error {
 		return fmt.Errorf("global checkpoint floor is %d, expected %d", o.committedGlobal, cp.Global)
 	}
 	o.committedGlobal = cp.Global + 1
-	queue := o.queues[cp.Inode]
+	queue := o.pendingByInode[cp.Inode]
 	if len(queue) == 0 || queue[0] != cp {
 		o.Unlock()
 		return errors.New("ordered checkpoint queue changed unexpectedly")
@@ -519,21 +607,29 @@ func (o *orderedCoordinator) process(cp *orderedCheckpoint) error {
 		o.Unlock()
 		return errors.New("global ordered checkpoint queue changed unexpectedly")
 	}
-	o.queues[cp.Inode] = queue[1:]
+	o.pendingByInode[cp.Inode] = queue[1:]
+	if len(o.pendingByInode[cp.Inode]) == 0 {
+		delete(o.pendingByInode, cp.Inode)
+	}
 	o.global = o.global[1:]
 	o.completed = append(o.completed, cp)
-	releaseHold := len(o.queues[cp.Inode]) == 0 && o.held[cp.Inode]
+	releaseHold := len(o.pendingByInode[cp.Inode]) == 0 && o.held[cp.Inode]
 	if releaseHold {
 		delete(o.held, cp.Inode)
 	}
-	close(o.changed)
-	o.changed = make(chan struct{})
+	o.notifyLocked()
+	o.uploadCond.Broadcast()
 	o.Unlock()
 	o.notifyFloorFlusher()
 	if releaseHold {
 		_ = o.m.Close(meta.Background(), cp.Inode)
 	}
 	return nil
+}
+
+func (o *orderedCoordinator) notifyLocked() {
+	close(o.changed)
+	o.changed = make(chan struct{})
 }
 
 func (o *orderedCoordinator) notifyFloorFlusher() {
@@ -596,19 +692,6 @@ func (o *orderedCoordinator) flushCompleted() error {
 	return nil
 }
 
-func (o *orderedCoordinator) waitForCommitTurn(cp *orderedCheckpoint) error {
-	for {
-		o.RLock()
-		ready := len(o.global) > 0 && o.global[0] == cp
-		changed := o.changed
-		o.RUnlock()
-		if ready {
-			return nil
-		}
-		<-changed
-	}
-}
-
 func containsOrderedSlice(slices []meta.Slice, pos uint32, expected meta.Slice) bool {
 	wantEnd := pos + expected.Len
 	var cursor, covered uint32
@@ -638,7 +721,7 @@ func containsOrderedSlice(slices []meta.Slice, pos uint32, expected meta.Slice) 
 func (o *orderedCoordinator) drain(ctx meta.Context, inode Ino) syscall.Errno {
 	for {
 		o.RLock()
-		empty := len(o.queues[inode]) == 0
+		empty := len(o.pendingByInode[inode]) == 0
 		completed := false
 		for _, cp := range o.completed {
 			if cp.Inode == inode {
@@ -671,7 +754,7 @@ func (o *orderedCoordinator) drainAll() error {
 	for {
 		o.RLock()
 		empty := true
-		for _, queue := range o.queues {
+		for _, queue := range o.pendingByInode {
 			if len(queue) > 0 {
 				empty = false
 				break
@@ -690,7 +773,7 @@ func (o *orderedCoordinator) length(inode Ino) uint64 {
 	o.RLock()
 	defer o.RUnlock()
 	var length uint64
-	for _, cp := range o.queues[inode] {
+	for _, cp := range o.pendingByInode[inode] {
 		for _, s := range cp.Slices {
 			end := uint64(s.Chunk)*meta.ChunkSize + uint64(s.Pos+s.Len)
 			if end > length {
@@ -704,7 +787,7 @@ func (o *orderedCoordinator) length(inode Ino) uint64 {
 func (o *orderedCoordinator) overlay(inode Ino, chunkIndex uint32, base []meta.Slice) []meta.Slice {
 	o.RLock()
 	var pending []orderedSlice
-	for _, cp := range o.queues[inode] {
+	for _, cp := range o.pendingByInode[inode] {
 		for _, s := range cp.Slices {
 			if s.Chunk == chunkIndex {
 				pending = append(pending, s)

@@ -58,6 +58,40 @@ func TestOrderedWritebackDisablesDelayedUpload(t *testing.T) {
 	require.Empty(t, conf.UploadHours)
 }
 
+func TestOrderedWritebackUploadsIndividualBlocks(t *testing.T) {
+	mem, err := object.CreateStorage("mem", "", "", "", "")
+	require.NoError(t, err)
+	conf := defaultConf
+	conf.CacheDir = t.TempDir()
+	conf.CacheChecksum = CsFull
+	conf.CacheFullBlock = true
+	conf.OrderedWriteback = true
+	conf.MaxUpload = 4
+	conf.SelfCheck("ordered-blocks")
+	store := NewCachedStore(mem, conf, nil)
+	ordered := store.(OrderedStore)
+
+	const id = uint64(42)
+	length := conf.BlockSize*2 + 123
+	writer := store.NewWriter(id, 0)
+	data := bytes.Repeat([]byte("x"), length)
+	n, err := writer.WriteAt(data, 0)
+	require.NoError(t, err)
+	require.Equal(t, length, n)
+	require.NoError(t, writer.Finish(length))
+	require.NoError(t, ordered.SyncStaging(id, length))
+	require.Equal(t, 3, ordered.StagingBlocks(id, length))
+
+	keys := sliceForRead(id, length, store.(*cachedStore)).keys()
+	for block, key := range keys {
+		require.NoError(t, ordered.UploadStagingBlock(id, length, block))
+		_, err = mem.Head(context.Background(), key)
+		require.NoError(t, err)
+	}
+	require.Error(t, ordered.UploadStagingBlock(id, length, len(keys)))
+	ordered.RemoveStaging(id, length)
+}
+
 func testStore(t *testing.T, store ChunkStore) {
 	writer := store.NewWriter(1, 0)
 	data := []byte("hello world")
