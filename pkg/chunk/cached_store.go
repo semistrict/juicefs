@@ -375,7 +375,11 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 		return fmt.Errorf("Compress block key %s: %s", key, err)
 	}
 	buf.Data = buf.Data[:n]
+	return store.uploadEncoded(ctx, key, buf, sync, s)
+}
 
+func (store *cachedStore) uploadEncoded(ctx context.Context, key string, buf *Page, sync bool, s *wSlice) error {
+	var err error
 	try, max := 0, 3
 	if sync {
 		max = store.conf.MaxRetries + 1
@@ -1056,20 +1060,23 @@ func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
 		}
 		return
 	}
-	block := NewOffPage(blen)
-	_, err = f.ReadAt(block.Data, 0)
 	tierID := uint8(0)
-	if err == nil {
-		footer := &stageFooter{}
-		if ferr := footer.unmarshal(f); ferr != nil {
-			logger.Warnf("Parse stage footer of %s failed, upload with default tier: %s", stagingPath, ferr)
-		} else {
-			tierID = footer.Tier
-		}
+	footer := &stageFooter{}
+	if ferr := footer.unmarshal(f); ferr != nil {
+		logger.Warnf("Parse stage footer of %s failed, upload with default tier: %s", stagingPath, ferr)
+	} else {
+		tierID = footer.Tier
+	}
+	block, encoded, err := f.encodedPage()
+	if err == nil && !encoded {
+		block = NewOffPage(blen)
+		_, err = f.ReadAt(block.Data, 0)
 	}
 	_ = f.Close()
 	if err != nil {
-		block.Release()
+		if block != nil {
+			block.Release()
+		}
 		logger.Errorf("Read staging file %s: %s", stagingPath, err)
 		return
 	}
@@ -1080,7 +1087,13 @@ func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
 	}
 	ctx := context.WithValue(context.Background(), object.TierKey{}, tierID)
 	store.stageBlockDelay.Add(time.Since(item.ts).Seconds())
-	if err = store.upload(ctx, key, block, nil); err == nil {
+	if encoded {
+		err = store.uploadEncoded(ctx, key, block, false, nil)
+		block.Release()
+	} else {
+		err = store.upload(ctx, key, block, nil)
+	}
+	if err == nil {
 		if !store.isPendingValid(key) { // Delete leaked objects if it's already deleted by other goroutines
 			err := store.delete(key)
 			logger.Infof("Key %s is not needed, abandoned, err: %v", key, err)

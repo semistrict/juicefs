@@ -154,6 +154,50 @@ func TestStoreCompressed(t *testing.T) {
 	testStore(t, store)
 }
 
+func TestCompressedWritebackUploadsCachedRepresentation(t *testing.T) {
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	conf := defaultConf
+	conf.CacheDir = t.TempDir()
+	conf.Compress = "lz4"
+	conf.CacheChecksum = CsFull
+	conf.Writeback = true
+	conf.WritebackThresholdSize = conf.BlockSize + 1
+	conf.UploadDelay = time.Hour
+	store := NewCachedStore(mem, conf, nil).(*cachedStore)
+
+	data := bytes.Repeat([]byte("compressed-writeback-data-"), 16<<10)
+	writer := store.NewWriter(42, 0)
+	n, err := writer.WriteAt(data, 0)
+	require.NoError(t, err)
+	require.Equal(t, len(data), n)
+	require.NoError(t, writer.Finish(len(data)))
+
+	key := sliceForRead(42, len(data), store).key(0)
+	cache := store.bcache.(*cacheManager).getStore(key)
+	stagingPath := cache.stagePath(key)
+	cf, err := openCacheFile(stagingPath, len(data), conf.CacheChecksum)
+	require.NoError(t, err)
+	encoded, ok, err := cf.encodedPage()
+	require.NoError(t, err)
+	require.True(t, ok)
+	wantObject := append([]byte(nil), encoded.Data...)
+	encoded.Release()
+	require.NoError(t, cf.Close())
+
+	store.uploadStagingFile(key, stagingPath)
+	in, err := mem.Get(ctx, key, 0, -1)
+	require.NoError(t, err)
+	gotObject, err := io.ReadAll(in)
+	require.NoError(t, err)
+	require.NoError(t, in.Close())
+	require.Equal(t, wantObject, gotObject)
+	decoded := make([]byte, len(data))
+	n, err = store.compressor.Decompress(decoded, gotObject)
+	require.NoError(t, err)
+	require.Equal(t, len(data), n)
+	require.Equal(t, data, decoded)
+}
+
 func TestStoreLimited(t *testing.T) {
 	mem, _ := object.CreateStorage("mem", "", "", "", "")
 	conf := defaultConf
