@@ -212,6 +212,10 @@ func dataCacheFlags() []cli.Flag {
 			Name:  "writeback",
 			Usage: "upload blocks in background",
 		},
+		&cli.BoolFlag{
+			Name:  "ordered-writeback",
+			Usage: "record fsync checkpoints in the local cache and publish them in mount-wide fsync order",
+		},
 		&cli.StringFlag{
 			Name:  "writeback-threshold-size",
 			Value: "0",

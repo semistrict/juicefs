@@ -59,7 +59,7 @@ func format(url string) {
 	}
 }
 
-func mount(url, mp string) {
+func mount(url, mp, cacheDir string, orderedWriteback bool) {
 	if err := os.MkdirAll(mp, 0777); err != nil {
 		log.Fatalf("create %s: %s", mp, err)
 	}
@@ -80,6 +80,15 @@ func mount(url, mp string) {
 		BufferSize:  300 << 20,
 		CacheSize:   1024,
 		CacheDir:    "memory",
+	}
+	if orderedWriteback {
+		chunkConf.CacheDir = cacheDir
+		chunkConf.CacheSize = 1 << 30
+		chunkConf.CacheMode = 0600
+		chunkConf.CacheFullBlock = true
+		chunkConf.AutoCreate = true
+		chunkConf.OrderedWriteback = true
+		chunkConf.SelfCheck(format.UUID)
 	}
 
 	blob, err := object.CreateStorage(strings.ToLower(format.Storage), format.Bucket, format.AccessKey, format.SecretKey, format.SessionToken)
@@ -157,9 +166,9 @@ func waitMountpoint(mp string) chan error {
 	return ch
 }
 
-func setUp(metaUrl, mp string) error {
+func setUp(metaUrl, mp, cacheDir string, orderedWriteback bool) error {
 	format(metaUrl)
-	go mount(metaUrl, mp)
+	go mount(metaUrl, mp, cacheDir, orderedWriteback)
 	return <-waitMountpoint(mp)
 }
 
@@ -272,6 +281,20 @@ func PosixLock(t *testing.T, mp string) {
 }
 
 func TestFUSE(t *testing.T) {
+	for _, mode := range []struct {
+		name             string
+		orderedWriteback bool
+	}{
+		{name: "default"},
+		{name: "ordered-writeback", orderedWriteback: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			testFUSE(t, mode.orderedWriteback)
+		})
+	}
+}
+
+func testFUSE(t *testing.T, orderedWriteback bool) {
 	f, err := os.CreateTemp("", "meta")
 	if err != nil {
 		t.Fatal(err)
@@ -282,7 +305,7 @@ func TestFUSE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = setUp(metaUrl, mp)
+	err = setUp(metaUrl, mp, t.TempDir(), orderedWriteback)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}

@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -46,6 +47,7 @@ type DataWriter interface {
 	GetLength(inode Ino) uint64
 	Truncate(inode Ino, length uint64)
 	UpdateMtime(inode Ino, mtime time.Time)
+	Drain(ctx meta.Context, inode Ino) syscall.Errno
 	FlushAll() error
 }
 
@@ -63,6 +65,7 @@ type sliceWriter struct {
 	notify  *utils.Cond
 	started time.Time
 	lastMod time.Time
+	order   uint64
 
 	growing   bool
 	committed bool
@@ -203,7 +206,20 @@ func (c *chunkWriter) commitThread() {
 		err := s.err
 		f.Unlock()
 
-		if err == 0 {
+		if err == 0 && f.w.ordered != nil {
+			f.Lock()
+			f.pending = append(f.pending, orderedSlice{
+				Order:         s.order,
+				Chunk:         c.indx,
+				Pos:           s.off,
+				ID:            s.id,
+				Size:          s.length,
+				Off:           s.soff,
+				Len:           s.slen,
+				MtimeUnixNano: s.lastMod.UnixNano(),
+			})
+			f.Unlock()
+		} else if err == 0 {
 			var ss = meta.Slice{Id: s.id, Size: s.length, Off: s.soff, Len: s.slen}
 			err = f.w.m.Write(meta.Background(), f.inode, c.indx, s.off, ss, s.lastMod)
 			f.w.reader.Invalidate(f.inode, uint64(c.indx)*meta.ChunkSize+uint64(s.off), uint64(ss.Len))
@@ -244,6 +260,8 @@ type fileWriter struct {
 	writewaiting uint16
 	refs         uint16
 	chunks       map[uint32]*chunkWriter
+	nextOrder    uint64
+	pending      []orderedSlice
 
 	flushcond  *utils.Cond // wait for chunks==nil (flush)
 	writecond  *utils.Cond // wait for flushwaiting==0 (write)
@@ -279,7 +297,9 @@ func (f *fileWriter) writeChunk(ctx meta.Context, indx uint32, off uint32, data 
 			writer:  f.w.store.NewWriter(0, f.tierID),
 			notify:  utils.NewCond(&f.Mutex),
 			started: time.Now(),
+			order:   f.nextOrder,
 		}
+		f.nextOrder++
 		go s.prepareID(meta.Background(), false)
 		c.slices = append(c.slices, s)
 		if len(c.slices) == 1 {
@@ -430,6 +450,15 @@ func (f *fileWriter) flush(ctx meta.Context, writeback bool) syscall.Errno {
 	if err == 0 {
 		err = f.err
 	}
+	if err == 0 && f.w.ordered != nil && len(f.pending) > 0 {
+		pending := append([]orderedSlice(nil), f.pending...)
+		if checkpointErr := f.w.ordered.checkpoint(f.inode, pending); checkpointErr != nil {
+			logger.Errorf("checkpoint inode %d: %s", f.inode, checkpointErr)
+			err = syscall.EIO
+		} else {
+			f.pending = nil
+		}
+	}
 	return err
 }
 
@@ -457,14 +486,16 @@ func (f *fileWriter) Truncate(length uint64) {
 
 type dataWriter struct {
 	sync.Mutex
-	m          meta.Meta
-	store      chunk.ChunkStore
-	conf       *Config
-	reader     DataReader
-	blockSize  int
-	bufferSize int64
-	files      map[Ino]*fileWriter
-	maxRetries uint32
+	m            meta.Meta
+	store        chunk.ChunkStore
+	conf         *Config
+	reader       DataReader
+	blockSize    int
+	bufferSize   int64
+	files        map[Ino]*fileWriter
+	maxRetries   uint32
+	ordered      *orderedCoordinator
+	orderedGuard *flock.Flock
 }
 
 func NewDataWriter(conf *Config, m meta.Meta, store chunk.ChunkStore, reader DataReader) DataWriter {
@@ -477,6 +508,15 @@ func NewDataWriter(conf *Config, m meta.Meta, store chunk.ChunkStore, reader Dat
 		bufferSize: int64(conf.Chunk.BufferSize),
 		files:      make(map[Ino]*fileWriter),
 		maxRetries: uint32(conf.Meta.Retries),
+	}
+	ordered, orderedGuard, err := newOrderedCoordinator(conf, m, store, reader)
+	if err != nil {
+		logger.Fatalf("initialize ordered writeback: %s", err)
+	}
+	w.ordered = ordered
+	w.orderedGuard = orderedGuard
+	if r, ok := reader.(*dataReader); ok {
+		r.ordered = ordered
 	}
 	go w.flushAll()
 	return w
@@ -517,6 +557,14 @@ func (w *dataWriter) Open(inode Ino, len uint64, tierID uint8) FileWriter {
 	defer w.Unlock()
 	f, ok := w.files[inode]
 	if !ok {
+		if w.ordered != nil {
+			if err := w.ordered.prepare(inode); err != nil {
+				logger.Errorf("prepare ordered checkpoint directory for inode %d: %s", inode, err)
+			}
+			if staged := w.ordered.length(inode); staged > len {
+				len = staged
+			}
+		}
 		f = &fileWriter{
 			w:      w,
 			inode:  inode,
@@ -561,6 +609,9 @@ func (w *dataWriter) GetLength(inode Ino) uint64 {
 	if f != nil {
 		return f.GetLength()
 	}
+	if w.ordered != nil {
+		return w.ordered.length(inode)
+	}
 	return 0
 }
 
@@ -576,6 +627,13 @@ func (w *dataWriter) UpdateMtime(inode Ino, mtime time.Time) {
 	if f != nil {
 		f.updateMtime(mtime)
 	}
+}
+
+func (w *dataWriter) Drain(ctx meta.Context, inode Ino) syscall.Errno {
+	if w.ordered == nil {
+		return 0
+	}
+	return w.ordered.drain(ctx, inode)
 }
 
 func (w *dataWriter) FlushAll() error {
@@ -594,5 +652,8 @@ func (w *dataWriter) FlushAll() error {
 		w.Lock()
 	}
 	w.Unlock()
+	if w.ordered != nil {
+		return w.ordered.drainAll()
+	}
 	return err
 }

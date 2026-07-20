@@ -386,6 +386,7 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 		MaxStageWrite:          c.Int("max-stage-write"),
 		MaxRetries:             c.Int("io-retries"),
 		Writeback:              c.Bool("writeback"),
+		OrderedWriteback:       c.Bool("ordered-writeback"),
 		WritebackThresholdSize: int(utils.ParseBytes(c, "writeback-threshold-size", 'B')),
 		Prefetch:               c.Int("prefetch"),
 		BufferSize:             utils.ParseBytes(c, "buffer-size", 'M'),

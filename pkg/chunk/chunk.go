@@ -48,3 +48,12 @@ type ChunkStore interface {
 	UpdateLimit(upload, download int64)
 	BlobStorage() object.ObjectStorage
 }
+
+// OrderedStore exposes durable staging operations used by ordered writeback.
+type OrderedStore interface {
+	SyncStaging(id uint64, length int) error
+	StagingBlocks(id uint64, length int) int
+	UploadStagingBlock(id uint64, length, block int) error
+	RemoveStaging(id uint64, length int)
+	CleanupStaging(keep map[uint64]int) error
+}

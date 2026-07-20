@@ -10,6 +10,9 @@ on:
     - '**/fs.py'
     - '**/fs_test.py'
     - '**/fs_acl_test.py'
+    - 'pkg/vfs/ordered_writer.go'
+    - 'pkg/chunk/cached_store.go'
+    - 'pkg/chunk/disk_cache.go'
   pull_request:
     branches:
     - main
@@ -19,6 +22,9 @@ on:
     - '**/fs.py'
     - '**/fs_test.py'
     - '**/fs_acl_test.py'
+    - 'pkg/vfs/ordered_writer.go'
+    - 'pkg/chunk/cached_store.go'
+    - 'pkg/chunk/disk_cache.go'
   schedule:
     - cron:  '0 17 * * 0'
   workflow_dispatch:
@@ -35,6 +41,7 @@ jobs:
       fail-fast: false
       matrix:
         meta: ['redis', 'mysql', 'tikv']
+        write_mode: ['default', 'ordered']
         # meta: ['redis']
         
     runs-on: ubuntu-latest
@@ -92,7 +99,12 @@ jobs:
         run: |
           source .github/scripts/start_meta_engine.sh
           meta_url=$(get_meta_url ${{matrix.meta}})
-          sudo GOCOVERDIR=$(pwd)/cover ./juicefs mount -d $meta_url /tmp/jfs --no-usage-report --enable-xattr 
+          mount_options=()
+          if [ "${{matrix.write_mode}}" = "ordered" ]; then
+            mount_options=(--ordered-writeback --cache-dir /var/jfsCache-ordered)
+          fi
+          coverage_dir="$(pwd)/cover"
+          sudo GOCOVERDIR="$coverage_dir" ./juicefs mount -d "$meta_url" /tmp/jfs --no-usage-report --enable-xattr "${mount_options[@]}"
           if [ ! -f /tmp/jfs/.accesslog ]; then
             echo "<FATAL>: mount failed"
             exit 1

@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
@@ -70,7 +71,21 @@ func TestFileStat(t *testing.T) {
 
 // nolint:errcheck
 func TestFileSystem(t *testing.T) {
-	fs := createTestFS(t)
+	for _, mode := range []struct {
+		name             string
+		orderedWriteback bool
+	}{
+		{name: "default"},
+		{name: "ordered-writeback", orderedWriteback: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			testFileSystem(t, mode.orderedWriteback)
+		})
+	}
+}
+
+func testFileSystem(t *testing.T, orderedWriteback bool) {
+	fs := createTestFSMode(t, orderedWriteback)
 	ctx := meta.NewContext(1, 1, []uint32{2})
 	if total, avail := fs.StatFS(ctx); total != 1<<30 || avail != (1<<30) {
 		t.Fatalf("statfs: %d %d", total, avail)
@@ -345,22 +360,37 @@ func TestBatchDeleteEntriesChecksParentWriteAndSearchPermission(t *testing.T) {
 }
 
 func createTestFS(t testing.TB) *FileSystem {
+	return createTestFSMode(t, false)
+}
+
+func createTestFSMode(t testing.TB, orderedWriteback bool) *FileSystem {
 	m := meta.NewClient("memkv://", nil)
 	format := &meta.Format{
 		Name:      "test",
+		UUID:      uuid.NewString(),
 		BlockSize: 4096,
 		Capacity:  1 << 30,
 		DirStats:  true,
 	}
 	_ = m.Init(format, true)
+	chunkConf := &chunk.Config{
+		BlockSize:   format.BlockSize << 10,
+		MaxUpload:   1,
+		MaxDownload: 200,
+		BufferSize:  100 << 20,
+	}
+	if orderedWriteback {
+		chunkConf.CacheDir = t.TempDir()
+		chunkConf.CacheSize = 128 << 20
+		chunkConf.CacheMode = 0600
+		chunkConf.CacheFullBlock = true
+		chunkConf.AutoCreate = true
+		chunkConf.OrderedWriteback = true
+		chunkConf.SelfCheck(format.UUID)
+	}
 	var conf = vfs.Config{
-		Meta: meta.DefaultConf(),
-		Chunk: &chunk.Config{
-			BlockSize:   format.BlockSize << 10,
-			MaxUpload:   1,
-			MaxDownload: 200,
-			BufferSize:  100 << 20,
-		},
+		Meta:            meta.DefaultConf(),
+		Chunk:           chunkConf,
 		DirEntryTimeout: time.Millisecond * 100,
 		EntryTimeout:    time.Millisecond * 100,
 		AttrTimeout:     time.Millisecond * 100,

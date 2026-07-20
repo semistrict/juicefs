@@ -243,6 +243,7 @@ type wSlice struct {
 	uploadError error
 	pendings    int
 	writeback   bool
+	ordered     bool
 	tierID      uint8
 }
 
@@ -252,6 +253,7 @@ func sliceForWrite(id uint64, store *cachedStore, tierID uint8) *wSlice {
 		pages:     make([][]*Page, chunkSize/store.conf.BlockSize),
 		errors:    make(chan error, chunkSize/store.conf.BlockSize),
 		writeback: store.conf.Writeback,
+		ordered:   store.conf.OrderedWriteback,
 		tierID:    tierID,
 	}
 }
@@ -441,6 +443,10 @@ func (s *wSlice) upload(indx int) {
 				}
 			} else {
 				s.errors <- nil
+				if s.ordered {
+					block.Release()
+					return
+				}
 				if s.store.conf.UploadDelay == 0 && s.store.canUpload() {
 					select {
 					case s.store.currentUpload <- struct{}{}:
@@ -545,6 +551,7 @@ type Config struct {
 	UploadLimit            int64 // bytes per second
 	DownloadLimit          int64 // bytes per second
 	Writeback              bool
+	OrderedWriteback       bool
 	WritebackThresholdSize int
 	UploadDelay            time.Duration
 	UploadHours            string
@@ -560,6 +567,14 @@ type Config struct {
 }
 
 func (c *Config) SelfCheck(uuid string) {
+	if c.OrderedWriteback {
+		c.Writeback = true
+		if c.UploadDelay > 0 || c.UploadHours != "" {
+			logger.Warnf("delayed upload is incompatible with ordered-writeback and will be disabled")
+			c.UploadDelay = 0
+			c.UploadHours = ""
+		}
+	}
 	if !c.CacheEnabled() {
 		if c.Writeback || c.Prefetch > 0 {
 			logger.Warnf("cache-size is 0, writeback and prefetch will be disabled")
@@ -595,6 +610,10 @@ func (c *Config) SelfCheck(uuid string) {
 		if cs := []string{CsNone, CsFull, CsShrink, CsExtend}; !utils.StringContains(cs, c.CacheChecksum) {
 			logger.Warnf("verify-cache-checksum should be one of %v", cs)
 			c.CacheChecksum = CsExtend
+		}
+		if c.OrderedWriteback && c.CacheChecksum == CsNone {
+			logger.Warnf("ordered-writeback requires staged-block checksums, setting verify-cache-checksum to full")
+			c.CacheChecksum = CsFull
 		}
 	} else if c.Writeback {
 		logger.Warnf("writeback is not supported in memory cache mode")
@@ -1167,6 +1186,86 @@ func (store *cachedStore) NewReader(id uint64, length int) Reader {
 
 func (store *cachedStore) NewWriter(id uint64, tierID uint8) Writer {
 	return sliceForWrite(id, store, tierID)
+}
+
+func (store *cachedStore) SyncStaging(id uint64, length int) error {
+	r := sliceForRead(id, length, store)
+	for _, key := range r.keys() {
+		if err := store.bcache.syncStage(key); err != nil {
+			if os.IsNotExist(err) {
+				if _, headErr := store.storage.Head(context.Background(), key); headErr == nil {
+					continue
+				}
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (store *cachedStore) StagingBlocks(id uint64, length int) int {
+	r := sliceForRead(id, length, store)
+	return len(r.keys())
+}
+
+func (store *cachedStore) UploadStagingBlock(id uint64, length, block int) error {
+	r := sliceForRead(id, length, store)
+	keys := r.keys()
+	if block < 0 || block >= len(keys) {
+		return fmt.Errorf("invalid staging block %d for slice %d with %d blocks", block, id, len(keys))
+	}
+	return store.uploadOrderedStaging(keys[block])
+}
+
+func (store *cachedStore) uploadOrderedStaging(key string) error {
+	store.currentUpload <- struct{}{}
+	defer func() { <-store.currentUpload }()
+
+	blen := parseObjOrigSize(key)
+	stagingPath := store.bcache.stagingPath(key)
+	f, err := openCacheFile(stagingPath, blen, store.conf.CacheChecksum)
+	if err != nil {
+		if os.IsNotExist(err) {
+			_, err = store.storage.Head(context.Background(), key)
+		}
+		return err
+	}
+	block := NewOffPage(blen)
+	_, err = f.ReadAt(block.Data, 0)
+	tierID := uint8(0)
+	if err == nil {
+		footer := &stageFooter{}
+		if ferr := footer.unmarshal(f); ferr == nil {
+			tierID = footer.Tier
+		}
+	}
+	_ = f.Close()
+	if err != nil {
+		block.Release()
+		return err
+	}
+	ctx := context.WithValue(context.Background(), object.TierKey{}, tierID)
+	return store.upload(ctx, key, block, nil)
+}
+
+func (store *cachedStore) RemoveStaging(id uint64, length int) {
+	r := sliceForRead(id, length, store)
+	for _, key := range r.keys() {
+		store.bcache.uploaded(key, parseObjOrigSize(key))
+		if err := store.bcache.removeStage(key); err != nil && !os.IsNotExist(err) {
+			logger.Warnf("failed to remove ordered staging block %s: %s", key, err)
+		}
+	}
+}
+
+func (store *cachedStore) CleanupStaging(keep map[uint64]int) error {
+	keys := make(map[string]struct{})
+	for id, length := range keep {
+		for _, key := range sliceForRead(id, length, store).keys() {
+			keys[key] = struct{}{}
+		}
+	}
+	return store.bcache.cleanupOrderedStaging(keys)
 }
 
 func (store *cachedStore) Remove(id uint64, length int) error {

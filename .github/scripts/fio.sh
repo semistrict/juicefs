@@ -34,6 +34,12 @@ get_fio_job_options(){
         ;;
         "small-file-seq-write-256k") fio_job="small-file-seq-write-256k:     --rw=write --file_service_type=sequential --bs=256k --filesize=256k --nrfiles=10000 :--writeback"
         ;;
+        "small-file-fsync-4k-default") fio_job="small-file-fsync-4k-default:  --rw=write --file_service_type=sequential --bs=4k --filesize=4k --nrfiles=1000 --numjobs=8 --fsync=1"
+        ;;
+        "small-file-fsync-4k-writeback") fio_job="small-file-fsync-4k-writeback: --rw=write --file_service_type=sequential --bs=4k --filesize=4k --nrfiles=1000 --numjobs=8 --fsync=1 :--writeback"
+        ;;
+        "small-file-fsync-4k-ordered") fio_job="small-file-fsync-4k-ordered: --rw=write --file_service_type=sequential --bs=4k --filesize=4k --nrfiles=1000 --numjobs=8 --fsync=1 :--ordered-writeback"
+        ;;
         "small-file-multi-read-1") fio_job="small-file-multi-read-1:      --rw=read --file_service_type=sequential --bs=4k --filesize=4k --nrfiles=10000 --numjobs=1"
         ;;
         "small-file-multi-read-4") fio_job="small-file-multi-read-4:      --rw=read --file_service_type=sequential --bs=4k --filesize=4k --nrfiles=10000 --numjobs=4"

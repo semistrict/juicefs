@@ -155,6 +155,82 @@ test_remount_on_writeback(){
     compare_md5sum /tmp/test /tmp/jfs/test
 }
 
+ordered_writeback_format(){
+    ./juicefs format "$META_URL" myjfs --trash-days 0 --storage minio \
+        --bucket http://localhost:9000/test --access-key minioadmin --secret-key minioadmin
+}
+
+ordered_checkpoint_count(){
+    local cache_root=$1
+    find "$cache_root/orderedstaging" -name '*.json' -type f 2>/dev/null | wc -l | tr -d ' '
+}
+
+get_mount_pid(){
+    ./juicefs status --log-level error "$META_URL" 2>/dev/null | \
+        jq -r '.Sessions[] | select(.MountPoint == "/tmp/jfs") | .ProcessID' | head -n 1
+}
+
+test_ordered_writeback_crash_recovery(){
+    prepare_test
+    local cache_dir=/var/jfsCacheOrderedRecovery
+    local verify_cache=/var/jfsCacheOrderedVerify
+    rm -rf "$cache_dir" "$verify_cache"
+    ordered_writeback_format
+    ./juicefs mount "$META_URL" /tmp/jfs -d --ordered-writeback --cache-dir "$cache_dir"
+
+    trap 'docker unpause minio >/dev/null 2>&1 || true' EXIT
+    docker pause minio
+    python3 -c 'import os; a=os.open("/tmp/jfs/a", os.O_WRONLY|os.O_CREAT, 0o644); os.write(a, b"before-a"); os.fsync(a); os.close(a); b=os.open("/tmp/jfs/b", os.O_WRONLY|os.O_CREAT, 0o644); os.write(b, b"after-b"); os.fsync(b); os.close(b)'
+
+    local cache_root
+    cache_root=$(get_cache_dir)
+    local checkpoints
+    checkpoints=$(ordered_checkpoint_count "$cache_root")
+    [[ "$checkpoints" -ge 2 ]] || { echo "expected at least two ordered checkpoints, got $checkpoints"; exit 1; }
+
+    local mount_pid
+    mount_pid=$(get_mount_pid)
+    [[ -n "$mount_pid" && "$mount_pid" != "null" ]] || { echo "ordered mount process was not found"; exit 1; }
+    kill -9 "$mount_pid"
+    umount -l /tmp/jfs 2>/dev/null || true
+    wait_mount_process_killed "$mount_pid" 30
+
+    docker unpause minio
+    ./juicefs mount "$META_URL" /tmp/jfs -d --ordered-writeback --cache-dir "$cache_dir"
+    wait_stage_uploaded
+    wait_command_success "ordered_checkpoint_count '$cache_root'" "0" 60
+    umount_jfs /tmp/jfs "$META_URL"
+
+    ./juicefs mount "$META_URL" /tmp/jfs -d --cache-dir "$verify_cache"
+    [[ "$(cat /tmp/jfs/a)" == "before-a" ]] || { echo "file a was not recovered"; exit 1; }
+    [[ "$(cat /tmp/jfs/b)" == "after-b" ]] || { echo "file b was not recovered"; exit 1; }
+    trap - EXIT
+}
+
+test_ordered_writeback_cache_backpressure(){
+    prepare_test
+    mount_jfsCache1 32M
+    local cache_dir=/var/jfsCache1/ordered
+    rm -rf "$cache_dir"
+    ordered_writeback_format
+    ./juicefs mount "$META_URL" /tmp/jfs -d --ordered-writeback --cache-dir "$cache_dir" \
+        --cache-size 8M
+
+    trap 'docker unpause minio >/dev/null 2>&1 || true' EXIT
+    docker pause minio
+    dd if=/dev/zero of=/tmp/jfs/backpressure bs=1M count=64 conv=fsync status=none &
+    local writer_pid=$!
+    sleep 3
+    kill -0 "$writer_pid" 2>/dev/null || { echo "write completed while ordered staging was full and object storage was paused"; exit 1; }
+
+    docker unpause minio
+    timeout 60 tail --pid="$writer_pid" -f /dev/null
+    wait "$writer_pid"
+    wait_stage_uploaded
+    [[ "$(stat -c %s /tmp/jfs/backpressure)" -eq $((64 * 1024 * 1024)) ]] || { echo "backpressure file has the wrong size"; exit 1; }
+    trap - EXIT
+}
+
 test_writeback_threshold_size_stage_small_file(){
     prepare_test
     ./juicefs format $META_URL myjfs --compress lz4
@@ -810,4 +886,3 @@ test_rename_overwrite_stale_cache_with_trash(){
 }
 
 source .github/scripts/common/run_test.sh && run_test $@
-
