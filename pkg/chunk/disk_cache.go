@@ -17,6 +17,7 @@
 package chunk
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"hash/fnv"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -41,6 +43,7 @@ import (
 	"github.com/davies/groupcache/consistenthash"
 	"github.com/dustin/go-humanize"
 	"github.com/google/uuid"
+	"github.com/juicedata/juicefs/pkg/compress"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/murmur3"
@@ -88,13 +91,14 @@ type cacheStore struct {
 	pages         map[string]*Page
 	m             *cacheManagerMetrics
 
-	used      int64
-	keys      KeyIndex
-	scanned   bool
-	stageFull bool
-	rawFull   bool
-	checksum  string // checksum level
-	uploader  func(key, path string, force bool) bool
+	used       int64
+	keys       KeyIndex
+	scanned    bool
+	stageFull  atomic.Bool
+	rawFull    atomic.Bool
+	checksum   string // checksum level
+	compressor compress.Compressor
+	uploader   func(key, path string, force bool) bool
 
 	opTs map[time.Duration]func() error
 	opMu sync.Mutex
@@ -129,6 +133,7 @@ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64
 		maxStageWrite:       config.MaxStageWrite,
 		freeRatio:           config.FreeSpace,
 		checksum:            config.CacheChecksum,
+		compressor:          compress.NewCompressor(config.Compress),
 		hashPrefix:          config.HashPrefix,
 		scanInterval:        config.CacheScanInterval,
 		cacheExpire:         config.CacheExpire,
@@ -353,17 +358,17 @@ func (cache *cacheStore) isFull(usage DiskFreeRatio, stage bool) bool {
 func (cache *cacheStore) checkFreeSpace() {
 	for cache.available() {
 		usage := cache.curFreeRatio()
-		cache.stageFull = cache.isFull(usage, true)
-		cache.rawFull = cache.isFull(usage, false)
-		if cache.rawFull && cache.keys.name() != EvictionNone {
+		cache.stageFull.Store(cache.isFull(usage, true))
+		cache.rawFull.Store(cache.isFull(usage, false))
+		if cache.rawFull.Load() && cache.keys.name() != EvictionNone {
 			logger.Tracef("Cleanup cache when check free space (%s): free ratio (%d%%), space usage (%d%%), inodes usage (%d%%)", cache.dir, int(cache.freeRatio*100), int(usage.br*100), int(usage.fr*100))
 			cache.Lock()
 			cache.cleanupFull()
 			cache.Unlock()
 			usage = cache.curFreeRatio()
-			cache.rawFull = cache.isFull(usage, false)
+			cache.rawFull.Store(cache.isFull(usage, false))
 		}
-		if cache.rawFull {
+		if cache.rawFull.Load() {
 			cache.uploadStaging()
 		}
 		time.Sleep(time.Second)
@@ -445,7 +450,7 @@ func (cache *cacheStore) cache(key string, p *Page, force, dropCache bool) {
 	if !cache.enabled() {
 		return
 	}
-	if cache.rawFull && cache.keys.name() == EvictionNone {
+	if cache.rawFull.Load() && cache.keys.name() == EvictionNone {
 		logger.Debugf("Caching directory is full (%s), drop %s (%d bytes)", cache.dir, key, len(p.Data))
 		cache.m.cacheDrops.Add(1)
 		return
@@ -507,17 +512,48 @@ func (cache *cacheStore) curFreeRatio() DiskFreeRatio {
 	return usage
 }
 
-func (cache *cacheStore) flushPage(path string, data []byte, dropCache bool, tierID uint8) (err error) {
+func (cache *cacheStore) flushPage(path string, data []byte, dropCache bool, tierID uint8) (size int, err error) {
 	if !cache.available() {
-		return errCacheDown
+		return 0, errCacheDown
 	}
-
 	start := time.Now()
 	cache.m.cacheWrites.Add(1)
 	cache.m.cacheWriteBytes.Add(float64(len(data)))
 	defer func() {
 		cache.m.cacheWriteHist.Observe(time.Since(start).Seconds())
 	}()
+	encoded := data
+	var footerData []byte
+	if cache.compressor != nil && cache.compressor.CompressBound(len(data)) > len(data) {
+		compressedPage := NewOffPage(cache.compressor.CompressBound(len(data)))
+		defer compressedPage.Release()
+		encoded = compressedPage.Data
+		var n int
+		n, err = cache.compressor.Compress(encoded, data)
+		if err != nil {
+			return 0, fmt.Errorf("compress cache block: %w", err)
+		}
+		encoded = encoded[:n]
+		footerData, err = (&compressedCacheFooter{
+			Version:     compressedCacheVersion,
+			Compression: cache.compressor.Name(),
+			DataLength:  uint32(len(encoded)),
+			Tier:        tierID,
+		}).marshal()
+		if err != nil {
+			return 0, fmt.Errorf("marshal compressed cache footer: %w", err)
+		}
+		checksumLength := 0
+		if cache.checksum != CsNone {
+			checksumLength = len(checksum(data))
+		}
+		if len(encoded)+checksumLength+len(footerData) >= len(data) {
+			encoded = data
+			footerData = nil
+		}
+	}
+	size = len(encoded)
+
 	cache.createDir(filepath.Dir(path))
 	tmp := path + ".tmp"
 
@@ -528,7 +564,7 @@ func (cache *cacheStore) flushPage(path string, data []byte, dropCache bool, tie
 	})
 	if err != nil {
 		logger.Warnf("Can't create cache file %s: %s", tmp, err)
-		return err
+		return 0, err
 	}
 
 	defer func() {
@@ -537,19 +573,28 @@ func (cache *cacheStore) flushPage(path string, data []byte, dropCache bool, tie
 		}
 	}()
 
-	if err = cache.writeFile(f, data); err != nil {
+	if err = cache.writeFile(f, encoded); err != nil {
 		logger.Warnf("Write to cache file %s failed: %s", tmp, err)
 		_ = f.Close()
-		return
+		return 0, err
 	}
 	if cache.checksum != CsNone {
-		if err = cache.writeFile(f, checksum(data)); err != nil {
+		checksumData := checksum(data)
+		if err = cache.writeFile(f, checksumData); err != nil {
 			logger.Warnf("Write checksum to cache file %s failed: %s", tmp, err)
 			_ = f.Close()
-			return
+			return 0, err
 		}
+		size += len(checksumData)
 	}
-	if tierID != 0 {
+	if len(footerData) > 0 {
+		if err = cache.writeFile(f, footerData); err != nil {
+			logger.Warnf("Write compressed cache footer for %s failed: %s", tmp, err)
+			_ = f.Close()
+			return 0, err
+		}
+		size += len(footerData)
+	} else if tierID != 0 {
 		// only staged file has a footer
 		footer := stageFooter{Tier: tierID}
 		var fData []byte
@@ -557,25 +602,27 @@ func (cache *cacheStore) flushPage(path string, data []byte, dropCache bool, tie
 		if err != nil {
 			logger.Warnf("Marshal stage footer for cache file %s failed: %s", tmp, err)
 			_ = f.Close()
-			return
+			return 0, err
 		}
 		if err = cache.writeFile(f, fData); err != nil {
 			logger.Warnf("Write stage footer to cache file %s failed: %s", tmp, err)
 			_ = f.Close()
-			return
+			return 0, err
 		}
+		size += len(fData)
 	}
 	if dropCache {
 		dropOSCache(f)
 	}
 	if err = cache.closeFile(f); err != nil {
 		logger.Warnf("Close cache file %s failed: %s", tmp, err)
-		return
+		return 0, err
 	}
 	if err = cache.renameFile(tmp, path); err != nil {
 		logger.Warnf("Rename cache file %s -> %s failed: %s", tmp, path, err)
+		return 0, err
 	}
-	return
+	return size, nil
 }
 
 func (cache *cacheStore) createDir(dir string) {
@@ -738,8 +785,10 @@ func (cache *cacheStore) flush() {
 	for {
 		w := <-cache.pending
 		path := cache.cachePath(w.key)
-		if cache.enabled() && cache.flushPage(path, w.page.Data, w.dropCache, 0) == nil {
-			cache.add(w.key, int32(len(w.page.Data)), uint32(time.Now().Unix()))
+		if cache.enabled() {
+			if size, err := cache.flushPage(path, w.page.Data, w.dropCache, 0); err == nil {
+				cache.add(w.key, int32(size), uint32(time.Now().Unix()))
+			}
 		}
 		cache.Lock()
 		_, ok := cache.pages[w.key]
@@ -782,7 +831,7 @@ func (cache *cacheStore) add(key string, size int32, atime uint32) {
 
 func (cache *cacheStore) stage(key string, data []byte, tierID uint8) (string, error) {
 	stagingPath := cache.stagePath(key)
-	if cache.stageFull {
+	if cache.stageFull.Load() {
 		return stagingPath, errStageFull
 	}
 	if cache.maxStageWrite != 0 && stagingBlocks.Load() > int64(cache.maxStageWrite) {
@@ -790,7 +839,7 @@ func (cache *cacheStore) stage(key string, data []byte, tierID uint8) (string, e
 	}
 	stagingBlocks.Add(1)
 	defer stagingBlocks.Add(-1)
-	err := cache.flushPage(stagingPath, data, false, tierID)
+	size, err := cache.flushPage(stagingPath, data, false, tierID)
 	if err == nil {
 		cache.m.stageBlocks.Add(1)
 		cache.m.stageBlockBytes.Add(float64(len(data)))
@@ -799,7 +848,7 @@ func (cache *cacheStore) stage(key string, data []byte, tierID uint8) (string, e
 			path := cache.cachePath(key)
 			cache.createDir(filepath.Dir(path))
 			if err = os.Link(stagingPath, path); err == nil {
-				cache.add(key, -int32(len(data)), uint32(time.Now().Add(-cache.stagedBlockCooldown).Unix()))
+				cache.add(key, -int32(size), uint32(time.Now().Add(-cache.stagedBlockCooldown).Unix()))
 			} else {
 				logger.Warnf("link %s to %s failed: %s", stagingPath, path, err)
 			}
@@ -809,6 +858,19 @@ func (cache *cacheStore) stage(key string, data []byte, tierID uint8) (string, e
 }
 
 func (cache *cacheStore) uploaded(key string, size int) {
+	k := cache.getCacheKey(key)
+	cache.Lock()
+	if iter := cache.keys.get(k); iter != nil && iter.size < 0 {
+		iter.size = -iter.size
+		cache.keys.add(k, *iter)
+		cache.used += int64(iter.size + 4096)
+		cache.Unlock()
+		return
+	}
+	cache.Unlock()
+	if fi, err := os.Stat(cache.cachePath(key)); err == nil && fi.Size() > 0 && fi.Size() <= math.MaxInt32 {
+		size = int(fi.Size())
+	}
 	cache.add(key, int32(size), 0)
 }
 
@@ -991,9 +1053,17 @@ func (cache *cacheStore) scanCached(fast bool) {
 				if lastAtime := lastSnap.peekAtime(cache.getCacheKey(key)); lastAtime > atime {
 					atime = lastAtime
 				}
-				size := parseObjOrigSize(key) // track logical size
-				if size == 0 {
+				logicalSize := parseObjOrigSize(key)
+				if logicalSize == 0 {
 					logger.Warnf("Ignore file with unknown size: %s", path)
+					return nil
+				}
+				size := fi.Size()
+				if size == 0 {
+					size = int64(logicalSize)
+				}
+				if size < 0 || size > math.MaxInt32 {
+					logger.Warnf("Ignore file with invalid cache size %d: %s", size, path)
 					return nil
 				}
 				if getNlink(fi) > 1 {
@@ -1092,6 +1162,39 @@ func hasMeta(path string) bool {
 }
 
 var osPathSeparator = string([]byte{os.PathSeparator})
+
+// compressedCacheFooter identifies cache files whose data section is stored in
+// the same compressed representation used by object storage. The final six
+// bytes make the footer discoverable without knowing the compressed length:
+//
+//   - file content: [compressed data] [checksum of logical data?] [msgpack footer] [magic uint32] [len uint16]
+type compressedCacheFooter struct {
+	Version     uint8  `msgpack:"version"`
+	Compression string `msgpack:"compression"`
+	DataLength  uint32 `msgpack:"data_length"`
+	Tier        uint8  `msgpack:"tier"`
+}
+
+const (
+	compressedCacheVersion = uint8(1)
+	compressedCacheMagic   = uint32(0x4A464343) // JFCC
+	compressedCacheTailLen = 6
+)
+
+func (f *compressedCacheFooter) marshal() ([]byte, error) {
+	data, err := msgpack.Marshal(f)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > math.MaxUint16 {
+		return nil, fmt.Errorf("compressed cache footer too large: %d", len(data))
+	}
+	buff := make([]byte, 0, len(data)+compressedCacheTailLen)
+	buff = append(buff, data...)
+	buff = binary.BigEndian.AppendUint32(buff, compressedCacheMagic)
+	buff = binary.BigEndian.AppendUint16(buff, uint16(len(data)))
+	return buff, nil
+}
 
 func expandDir(pattern string) []string {
 	pattern = strings.TrimRight(pattern, "/")
@@ -1397,6 +1500,10 @@ func (f *stageFooter) marshal(align bool) ([]byte, error) {
 }
 
 func (f *stageFooter) unmarshal(cf *cacheFile) error {
+	if cf.compressedFooter != nil {
+		f.Tier = cf.compressedFooter.Tier
+		return nil
+	}
 	if cf.footerOff == 0 {
 		f.Tier = 0 // no footer, fall back to the default
 		return nil
@@ -1448,10 +1555,15 @@ func init() {
 
 type cacheFile struct {
 	*os.File
-	length    int // length of data
-	csLevel   string
-	size      int64 // size of file
-	footerOff int64 // offset of stageFooter in file (0 if none)
+	length           int // logical length of data
+	dataLength       int // encoded data length on disk
+	csLevel          string
+	size             int64 // size of file
+	checksumOff      int64
+	hasChecksum      bool
+	footerOff        int64 // offset of legacy stageFooter in file (0 if none)
+	compressedFooter *compressedCacheFooter
+	compressor       compress.Compressor
 }
 
 // Calculate 32-bits checksum for every 32 KiB data, so 512 Bytes for 4 MiB in total
@@ -1480,6 +1592,60 @@ func openCacheFile(name string, length int, level string) (*cacheFile, error) {
 		return nil, err
 	}
 	checksumLength := int64(((length-1)/csBlock + 1) * 4)
+	if fi.Size() < int64(length) && fi.Size() >= compressedCacheTailLen {
+		var tail [compressedCacheTailLen]byte
+		if _, err = fp.ReadAt(tail[:], fi.Size()-compressedCacheTailLen); err != nil {
+			_ = fp.Close()
+			return nil, err
+		}
+		if binary.BigEndian.Uint32(tail[:4]) == compressedCacheMagic {
+			footerLength := int64(binary.BigEndian.Uint16(tail[4:]))
+			footerOff := fi.Size() - compressedCacheTailLen - footerLength
+			if footerLength == 0 || footerOff < 0 {
+				_ = fp.Close()
+				return nil, fmt.Errorf("invalid compressed cache footer length %d", footerLength)
+			}
+			footerData := make([]byte, footerLength)
+			if _, err = fp.ReadAt(footerData, footerOff); err != nil {
+				_ = fp.Close()
+				return nil, err
+			}
+			footer := &compressedCacheFooter{}
+			if err = msgpack.Unmarshal(footerData, footer); err != nil {
+				_ = fp.Close()
+				return nil, fmt.Errorf("unmarshal compressed cache footer: %w", err)
+			}
+			if footer.Version != compressedCacheVersion {
+				_ = fp.Close()
+				return nil, fmt.Errorf("unsupported compressed cache version %d", footer.Version)
+			}
+			compressor := compress.NewCompressor(footer.Compression)
+			if compressor == nil || compressor.CompressBound(length) <= length {
+				_ = fp.Close()
+				return nil, fmt.Errorf("invalid cache compression %q", footer.Compression)
+			}
+			dataLength := int64(footer.DataLength)
+			storedChecksumLength := footerOff - dataLength
+			if dataLength <= 0 || storedChecksumLength != 0 && storedChecksumLength != checksumLength {
+				_ = fp.Close()
+				return nil, fmt.Errorf("invalid compressed cache size %d, data length %d, checksum length %d", fi.Size(), dataLength, storedChecksumLength)
+			}
+			if storedChecksumLength == 0 {
+				level = CsNone
+			}
+			return &cacheFile{
+				File:             fp,
+				length:           length,
+				dataLength:       int(dataLength),
+				csLevel:          level,
+				size:             fi.Size(),
+				checksumOff:      dataLength,
+				hasChecksum:      storedChecksumLength != 0,
+				compressedFooter: footer,
+				compressor:       compressor,
+			}, nil
+		}
+	}
 	extra := fi.Size() - int64(length)
 	if extra < 0 {
 		_ = fp.Close()
@@ -1502,7 +1668,7 @@ func openCacheFile(name string, length int, level string) (*cacheFile, error) {
 		level = CsNone
 		footerOff = int64(length)
 	}
-	cf := &cacheFile{File: fp, length: length, csLevel: level, footerOff: footerOff, size: fi.Size()}
+	cf := &cacheFile{File: fp, length: length, dataLength: length, csLevel: level, footerOff: footerOff, size: fi.Size(), checksumOff: int64(length), hasChecksum: level != CsNone}
 	return cf, nil
 }
 
@@ -1511,6 +1677,9 @@ func (cf *cacheFile) ReadAt(b []byte, off int64) (n int, err error) {
 	defer func() {
 		logger.Tracef("CacheFile readat returns n %d err %s", n, err)
 	}()
+	if cf.compressedFooter != nil {
+		return cf.readCompressedAt(b, off)
+	}
 	if cf.csLevel == CsNone || cf.csLevel == CsFull && (off != 0 || len(b) != cf.length) {
 		return cf.File.ReadAt(b, off)
 	}
@@ -1580,4 +1749,76 @@ func (cf *cacheFile) ReadAt(b []byte, off int64) (n int, err error) {
 		}
 	}
 	return
+}
+
+func (cf *cacheFile) readCompressedAt(b []byte, off int64) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if off < 0 {
+		return 0, errors.New("negative cache read offset")
+	}
+	if off >= int64(cf.length) {
+		return 0, io.EOF
+	}
+	encoded := NewOffPage(cf.dataLength)
+	defer encoded.Release()
+	if _, err := cf.File.ReadAt(encoded.Data, 0); err != nil {
+		return 0, err
+	}
+	decoded, err := cf.decodeCompressed(encoded.Data)
+	if err != nil {
+		return 0, err
+	}
+	defer decoded.Release()
+	n := copy(b, decoded.Data[off:])
+	if n < len(b) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (cf *cacheFile) decodeCompressed(encoded []byte) (*Page, error) {
+	decoded := NewOffPage(cf.length)
+	n, err := cf.compressor.Decompress(decoded.Data, encoded)
+	if err != nil {
+		decoded.Release()
+		return nil, fmt.Errorf("decompress cache block: %w", err)
+	}
+	if n != cf.length {
+		decoded.Release()
+		return nil, fmt.Errorf("decompressed cache length %d != expected %d", n, cf.length)
+	}
+	if cf.csLevel != CsNone && cf.hasChecksum {
+		expected := make([]byte, len(checksum(decoded.Data)))
+		if _, err = cf.File.ReadAt(expected, cf.checksumOff); err != nil {
+			decoded.Release()
+			return nil, err
+		}
+		if actual := checksum(decoded.Data); !bytes.Equal(actual, expected) {
+			decoded.Release()
+			return nil, errors.New("compressed cache checksum mismatch")
+		}
+	}
+	return decoded, nil
+}
+
+func (cf *cacheFile) encodedPage() (*Page, bool, error) {
+	if cf.compressedFooter == nil {
+		return nil, false, nil
+	}
+	page := NewOffPage(cf.dataLength)
+	if _, err := cf.File.ReadAt(page.Data, 0); err != nil {
+		page.Release()
+		return nil, true, err
+	}
+	if cf.csLevel != CsNone && cf.hasChecksum {
+		decoded, err := cf.decodeCompressed(page.Data)
+		if err != nil {
+			page.Release()
+			return nil, true, err
+		}
+		decoded.Release()
+	}
+	return page, true, nil
 }
